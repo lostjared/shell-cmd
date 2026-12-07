@@ -10,7 +10,7 @@
  *          filters (@c -f / @c --expr) which allow combining @c glob(), @c regex(), and
  *          @c regex_match() predicates with boolean operators @c and, @c or, and @c not.
  * @see https://lostsidedead.biz
- * @license GNU GPL v3
+ * @license MIT
  */
 
 #include "argx.hpp"

@@ -332,4 +332,4 @@ The repository currently contains at least these top-level files: `CMakeLists.tx
 Project website: `lostsidedead.biz/shell-cmd` is linked from the GitHub repository page. 
 ## License
 
-GPL-3.0
+Released under the MIT License. See [LICENSE](LICENSE).

@@ -473,4 +473,4 @@ In short, `shell-cmd` offers a more ergonomic command-templating experience with
 
 ## License
 
-See [LICENSE](LICENSE).
+Released under the MIT License. See [LICENSE](LICENSE).
