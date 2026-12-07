@@ -110,7 +110,7 @@ sudo make -f Makefile.cmd install
 ## Usage Synopsis
 
 ```
-shell-cmd [options] <path> "<command %1 [%2 %3..]>" <pattern> [extra_args..]
+shell-cmd [options] [--exec-cmd] <path> "<command %1 [%2 %3..]>" <pattern> [extra_args..]
 shell-cmd --files [options] <path> [pattern]
 ```
 
@@ -123,6 +123,7 @@ shell-cmd --files [options] <path> [pattern]
 | | `--files` | Print matching paths without invoking a command |
 | `-0` | `--null` | End each output record with a NUL byte in `--files` mode |
 | | `--contains REGEX` | Keep files with a line matching the content regex |
+| | `--exec-cmd` | Explicitly select command mode, which is also the default |
 | | `--line-number` | With `--contains`, print each matching line as `path:line:text`. Implies `--files` |
 | `-F` | `--fixed-strings` | Match the positional pattern as literal text |
 | | `--ignore-case` | Ignore case in path and content patterns |
@@ -191,7 +192,12 @@ shell-cmd --files --contains '^[[:space:]]*def test_' --glob src '*.py'
 
 # Print each matching line as path:line:text, with line numbering starting at 1
 shell-cmd --contains '^[[:space:]]*def test_' --line-number --glob src '*.py'
+
+# Print the full contents of each .cpp file that contains TODO or FIXME
+shell-cmd --contains 'TODO|FIXME' --exec-cmd . "cat %1" '\.cpp$'
 ```
+
+Use `--exec-cmd` for one command per matching file, with `%1` expanded to its path. Add `--dry-run` to preview the expanded commands. Choose one of `--exec-cmd`, `--files`, or `--line-number`.
 
 Each matching line produces one record with `--line-number`, including the full line text. In ordinary listing and command modes, each file matches at most once. `--list-all` collects the matching files and skips the command when the search finds none. Add `-0` to listing mode to keep record boundaries unambiguous when filenames contain newlines. In this format, the line text escapes NUL bytes as `\0` and backslashes as `\\`.
 

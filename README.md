@@ -21,7 +21,7 @@ sudo make install
 ## Usage
 
 ```
-shell-cmd [options] path "command %1 [%2 %3..]" pattern [extra_args..]
+shell-cmd [options] [--exec-cmd] path "command %1 [%2 %3..]" pattern [extra_args..]
 shell-cmd --files [options] path [pattern]
 ```
 
@@ -48,6 +48,7 @@ Pass option values separately (`-d 1`, `--depth 1`) or attach them (`-d1`, `--de
 | | `--smart-case` | Ignore case in each pattern that contains no ASCII uppercase letters |
 | | `--files` | Print matching paths without executing a command |
 | | `--contains REGEX` | Keep files with at least one line matching the content regex |
+| | `--exec-cmd` | Explicitly select command mode, which is also the default |
 | | `--line-number` | With `--contains`, print each matching line as `path:line:text`. Implies `--files` |
 | `-0` | `--null` | Terminate each output record with a NUL byte in `--files` mode |
 | `-i` | `--glob-exclude` | Treat the exclude pattern (`-x`) as a glob instead of regex |
@@ -99,8 +100,10 @@ shell-cmd --files --contains 'TODO|FIXME' --glob . '*.cpp'
 shell-cmd --contains 'TODO|FIXME' --line-number --glob . '*.cpp'
 
 # Run a command once per matching file
-shell-cmd --contains 'TODO|FIXME' . "wc -l %1" '\.cpp$'
+shell-cmd --contains 'TODO|FIXME' --exec-cmd . "cat %1" '\.cpp$'
 ```
+
+In the command example, `%1` is the matched file's path, so `cat` prints the entire file once even if several lines match. Use `--dry-run` to preview the commands. Choose one of `--exec-cmd`, `--files`, or `--line-number` for the invocation.
 
 `--line-number` starts counting at 1 and prints each matching line once, even if the regex matches several times on that line. For example, `./src/main.cpp:42:// TODO: add validation`. Add `-0` for NUL-terminated records. With `-0`, the line text escapes NUL bytes as `\0` and backslashes as `\\`. In command mode, the program searches for the first matching line in each file. With `--list-all`, it runs the batch command only when at least one file matches. File open and read errors produce a diagnostic and a failing exit status.
 

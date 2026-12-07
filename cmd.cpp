@@ -1037,7 +1037,7 @@ void print_help(const char *prog) {
     std::string g = co ? "\x1b[32m" : "";
     std::string r = co ? "\x1b[0m" : "";
     std::cout
-        << b << "usage:" << r << " " << bw << prog << r << " [options] path \"command %1 [%2 %3..]\" pattern [extra_args..]\n"
+        << b << "usage:" << r << " " << bw << prog << r << " [options] [--exec-cmd] path \"command %1 [%2 %3..]\" pattern [extra_args..]\n"
         << "       " << bw << prog << r << " --files [options] path [pattern]\n\n"
         << bw << "Recursively find matching paths and list them or run a command for each." << r << "\n\n"
         << by << "placeholders:" << r << "\n"
@@ -1058,6 +1058,8 @@ void print_help(const char *prog) {
         << "                     Omit the pattern to list all paths that pass the filters\n"
         << "                     An empty result is successful. Incompatible with --list-all\n"
         << "  " << g << "--contains REGEX" << r << "   Keep files with a line matching the content regex\n"
+        << "  " << g << "--exec-cmd" << r << "         Explicitly select command mode (the default)\n"
+        << "                     Incompatible with --files and --line-number\n"
         << "  " << g << "--line-number" << r << "      With --contains, print path:line:text (1-based)\n"
         << "                     Implies --files\n"
         << "  " << g << "-0, --null" << r << "          With --files, terminate each record with NUL instead of newline\n"
@@ -1088,6 +1090,7 @@ void print_help(const char *prog) {
         << "Option values can be separate or attached, for example -d1 and --depth=1.\n"
         << "Short flags can be grouped, for example -a0 with --files.\n\n"
         << "example: " << prog << " --files --smart-case . '\\.cpp$'\n"
+        << "         " << prog << " --contains 'TODO|FIXME' --exec-cmd . \"cat %1\" '\\.cpp$'\n"
         << "         " << prog << " --contains 'TODO|FIXME' --line-number . '\\.cpp$'\n"
         << "         " << prog << " --files -0 --glob . '*.cpp' | xargs -0 -r wc -l --\n";
 }
@@ -1113,6 +1116,7 @@ int main(int argc, char **argv) {
         IGNORE_CASE = 256,
         SMART_CASE,
         FILES,
+        EXEC_CMD,
         CONTAINS,
         LINE_NUMBER
     };
@@ -1165,12 +1169,14 @@ int main(int argc, char **argv) {
         .addFlag(IGNORE_CASE, "ignore-case", "case-insensitive patterns")
         .addFlag(SMART_CASE, "smart-case", "case sensitivity based on each pattern")
         .addFlag(FILES, "files", "print matching paths")
+        .addFlag(EXEC_CMD, "exec-cmd", "run a command on matching paths")
         .addFlagValue(CONTAINS, "contains", "content regex", accepts_empty_filter)
         .addFlag(LINE_NUMBER, "line-number", "print matching lines with line numbers")
         .addFlag('0', "NUL-terminate paths")
         .addFlag('0', "null", "NUL-terminate paths");
 
     std::vector<std::string> positional;
+    bool exec_cmd = false;
 
     try {
         arg::Argument option;
@@ -1264,6 +1270,9 @@ int main(int argc, char **argv) {
             case FILES:
                 opts.print_files = true;
                 break;
+            case EXEC_CMD:
+                exec_cmd = true;
+                break;
             case CONTAINS:
                 opts.content_pattern = option.arg_value;
                 break;
@@ -1286,6 +1295,10 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
+    if (exec_cmd && (opts.print_files || opts.line_number)) {
+        print_error("--exec-cmd cannot be combined with --files or --line-number.");
+        return EXIT_FAILURE;
+    }
     if (opts.line_number) {
         if (!opts.content_pattern) {
             print_error("--line-number requires --contains.");
