@@ -25,6 +25,8 @@ shell-cmd [options] path "command %1 [%2 %3..]" pattern [extra_args..]
 shell-cmd --files [options] path [pattern]
 ```
 
+Pass option values separately (`-d 1`, `--depth 1`) or attach them (`-d1`, `--depth=1`). Short flags can be grouped, as in `shell-cmd --files -a0 .`. Use an attached value for a pattern starting with a dash when passing it to an option such as `--exclude=-draft`.
+
 ### Placeholders
 
 | Placeholder | Description |

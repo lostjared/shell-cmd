@@ -22,7 +22,7 @@
 
 ### Argument Parsing
 
-`shell-cmd` uses a header-only argument parser (`argz.hpp`). See the options table for the available short and long forms. In command mode, positional arguments follow this order.
+`shell-cmd` uses a header-only argument parser (`argx.hpp`). Use separate values (`-d 1` or `--depth 1`), attach them (`-d1` or `--depth=1`), or group short flags (`-a0` with `--files`). Use an attached value for an exclude pattern that starts with a dash, as in `--exclude=-draft`. In command mode, positional arguments follow this order.
 
 | Position | Meaning |
 |----------|---------|

@@ -13,13 +13,15 @@
  * @license GNU GPL v3
  */
 
-#include "argz.hpp"
+#include "argx.hpp"
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <grp.h>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <print>
@@ -27,11 +29,13 @@
 #include <regex>
 #include <signal.h>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -100,7 +104,7 @@ struct Options {
     int max_depth = -1;                       ///< Max recursion depth (-1 = unlimited).
     SizeFilter size_filter;                   ///< Optional size filter.
     TimeFilter mtime_filter;                  ///< Optional modification-time filter.
-    std::string perm_filter;                  ///< Octal permission string, e.g. "755".
+    std::optional<mode_t> perm_filter;        ///< Parsed octal permissions.
     std::string user_filter;                  ///< Owner username filter.
     std::string group_filter;                 ///< Group name filter.
     char type_filter = 0;                     ///< Type filter: 'f' file, 'd' directory, 'l' symlink.
@@ -144,8 +148,6 @@ static void sigint_handler(int /*sig*/) {
 }
 
 std::string glob_to_regex(const std::string &glob);
-SizeFilter parse_size_filter(const std::string &s);
-TimeFilter parse_time_filter(const std::string &s);
 bool matches_filters(const fs::directory_entry &entry);
 bool proc_cmd(const std::string &cmd, std::span<const std::string> text, std::string file_string = "");
 void wait_for_slot();
@@ -478,63 +480,97 @@ struct PathMatcher {
     }
 };
 
+template <typename Integer>
+static Integer parse_integer(std::string_view value, std::string_view option, int base = 10) {
+    Integer result{};
+    if (!value.empty()) {
+        const auto end = value.data() + value.size();
+        const auto [ptr, ec] = std::from_chars(value.data(), end, result, base);
+        if (ec == std::errc{} && ptr == end)
+            return result;
+    }
+    throw std::invalid_argument(std::format("invalid value '{}' for {}", value, option));
+}
+
+static int parse_signed_integer(std::string_view value, std::string_view option) {
+    if (value.starts_with('+') && !value.substr(1).starts_with('-'))
+        value.remove_prefix(1);
+    return parse_integer<int>(value, option);
+}
+
+static CmpOp parse_comparison(std::string_view &value) {
+    if (value.starts_with('+')) {
+        value.remove_prefix(1);
+        return CmpOp::GT;
+    }
+    if (value.starts_with('-')) {
+        value.remove_prefix(1);
+        return CmpOp::LT;
+    }
+    return CmpOp::EQ;
+}
+
+static uintmax_t size_multiplier(char suffix) {
+    switch (suffix) {
+    case 'k':
+    case 'K':
+        return 1024;
+    case 'm':
+    case 'M':
+        return 1024 * 1024;
+    case 'g':
+    case 'G':
+        return 1024ULL * 1024 * 1024;
+    default:
+        return 0;
+    }
+}
+
+// argx already handles signed numbers. Size literals can also end in K, M, or G.
+static bool accepts_negative_size(const std::string &value) {
+    std::string_view size = value;
+    return size.size() > 2 && size.starts_with('-') && size_multiplier(size.back()) &&
+           size.substr(1, size.size() - 2).find_first_not_of("0123456789") == std::string_view::npos;
+}
+
+static bool accepts_empty_filter(const std::string &value) {
+    return value.empty();
+}
+
 /**
  * @brief Parse a size filter string into a SizeFilter.
- * @param s Filter string, e.g. "+10M", "-1K", "4096".
+ * @param value Filter string, e.g. "+10M", "-1K", "4096".
  *          Prefix '+' means greater-than, '-' means less-than, no prefix means exact.
  *          Suffix K/M/G multiplies by 1024/1048576/1073741824.
  * @return A populated SizeFilter with active=true.
  */
-SizeFilter parse_size_filter(const std::string &s) {
-    SizeFilter f;
-    f.active = true;
-    std::string val = s;
-    if (val[0] == '+') {
-        f.op = CmpOp::GT;
-        val = val.substr(1);
-    } else if (val[0] == '-') {
-        f.op = CmpOp::LT;
-        val = val.substr(1);
-    } else {
-        f.op = CmpOp::EQ;
-    }
+static SizeFilter parse_size_filter(std::string_view value) {
+    auto op = parse_comparison(value);
     uintmax_t multiplier = 1;
-    char suffix = val.back();
-    if (suffix == 'K' || suffix == 'k') {
-        multiplier = 1024;
-        val.pop_back();
-    } else if (suffix == 'M' || suffix == 'm') {
-        multiplier = 1024 * 1024;
-        val.pop_back();
-    } else if (suffix == 'G' || suffix == 'g') {
-        multiplier = 1024ULL * 1024 * 1024;
-        val.pop_back();
+    if (!value.empty()) {
+        if (auto scale = size_multiplier(value.back())) {
+            multiplier = scale;
+            value.remove_suffix(1);
+        }
     }
-    f.bytes = std::stoull(val) * multiplier;
-    return f;
+    auto size = parse_integer<uintmax_t>(value, "--size");
+    if (size > std::numeric_limits<uintmax_t>::max() / multiplier)
+        throw std::out_of_range("value for --size is out of range");
+    return {true, op, size * multiplier};
 }
 
 /**
  * @brief Parse a time filter string into a TimeFilter.
- * @param s Filter string, e.g. "+7", "-1", "3".
+ * @param value Filter string, e.g. "+7", "-1", "3".
  *          Prefix '+' means older-than, '-' means newer-than, no prefix means exact.
  * @return A populated TimeFilter with active=true.
  */
-TimeFilter parse_time_filter(const std::string &s) {
-    TimeFilter f;
-    f.active = true;
-    std::string val = s;
-    if (val[0] == '+') {
-        f.op = CmpOp::GT;
-        val = val.substr(1);
-    } else if (val[0] == '-') {
-        f.op = CmpOp::LT;
-        val = val.substr(1);
-    } else {
-        f.op = CmpOp::EQ;
-    }
-    f.days = std::stoi(val);
-    return f;
+static TimeFilter parse_time_filter(std::string_view value) {
+    auto op = parse_comparison(value);
+    auto days = parse_integer<unsigned int>(value, "--mtime");
+    if (!std::in_range<int>(days))
+        throw std::out_of_range("value for --mtime is out of range");
+    return {true, op, static_cast<int>(days)};
 }
 
 /**
@@ -611,13 +647,12 @@ bool matches_filters(const fs::directory_entry &entry) {
     }
 
     // Permission filter (octal comparison)
-    if (!opts.perm_filter.empty()) {
+    if (opts.perm_filter) {
         struct stat st;
         if (stat(entry.path().c_str(), &st) != 0)
             return false;
         auto mode = st.st_mode & 07777;
-        auto target = static_cast<mode_t>(std::stoul(opts.perm_filter, nullptr, 8));
-        if (mode != target)
+        if (mode != *opts.perm_filter)
             return false;
     }
 
@@ -975,13 +1010,15 @@ void print_help(const char *prog) {
         << "  " << g << "-w, --shell SHELL" << r << "   shell to use for execution (default: /bin/bash)\n"
         << "  " << g << "-h, --help" << r << "          show this help\n"
         << "  " << g << "--" << r << "                 treat all remaining arguments as positional\n\n"
+        << "Option values can be separate or attached, for example -d1 and --depth=1.\n"
+        << "Short flags can be grouped, for example -a0 with --files.\n\n"
         << "example: " << prog << " --files --smart-case . '\\.cpp$'\n"
         << "         " << prog << " --files -0 --glob . '*.cpp' | xargs -0 -r wc -l --\n";
 }
 
 /**
  * @brief Program entry point.
- * @details Parses command-line arguments via argz, configures options, validates
+ * @details Parses command-line arguments via argx, configures options, validates
  *          positional arguments and placeholder consistency, runs directory traversal,
  *          waits for parallel children, and prints a summary.
  * @param argc Argument count.
@@ -996,174 +1033,146 @@ int main(int argc, char **argv) {
     sigemptyset(&sa_int.sa_mask);
     sigaction(SIGINT, &sa_int, nullptr);
 
-    // Everything after -- is positional, including paths and patterns starting with '-'.
-    int options_end = 1;
-    while (options_end < argc && std::string_view(argv[options_end]) != "--")
-        ++options_end;
-
     enum LongOption {
-        EXPR = 256,
-        FIXED_STRINGS,
-        IGNORE_CASE,
+        IGNORE_CASE = 256,
         SMART_CASE,
-        FILES,
-        NULL_SEPARATOR
+        FILES
     };
 
-    Argz<std::string> argz(options_end, argv);
-    argz.addOptionSingle('n', "dry-run mode")
-        .addOptionDouble('N', "dry-run", "dry-run mode")
-        .addOptionSingle('v', "verbose output")
-        .addOptionDouble('V', "verbose", "verbose output")
-        .addOptionSingle('a', "include hidden files")
-        .addOptionDouble('A', "all", "include hidden files")
-        .addOptionSingleValue('d', "max depth")
-        .addOptionDoubleValue('D', "depth", "max depth")
-        .addOptionSingleValue('s', "size filter")
-        .addOptionDoubleValue('S', "size", "size filter")
-        .addOptionSingleValue('m', "modification time filter")
-        .addOptionDoubleValue('M', "mtime", "modification time filter")
-        .addOptionSingleValue('p', "permission filter")
-        .addOptionDoubleValue('P', "perm", "permission filter")
-        .addOptionSingleValue('u', "user filter")
-        .addOptionDoubleValue('U', "user", "user filter")
-        .addOptionSingleValue('g', "group filter")
-        .addOptionDoubleValue('G', "group", "group filter")
-        .addOptionSingleValue('t', "type filter")
-        .addOptionDoubleValue('T', "type", "type filter")
-        .addOptionSingleValue('x', "exclude pattern")
-        .addOptionDoubleValue('X', "exclude", "exclude pattern")
-        .addOptionSingle('e', "stop on error")
-        .addOptionDouble('E', "stop-on-error", "stop on error")
-        .addOptionSingle('c', "confirm mode")
-        .addOptionDouble('C', "confirm", "confirm mode")
-        .addOptionSingleValue('j', "parallel jobs")
-        .addOptionDoubleValue('J', "jobs", "parallel jobs")
-        .addOptionSingleValue('w', "shell path")
-        .addOptionDoubleValue('W', "shell", "shell path")
-        .addOptionSingle('l', "list all matches")
-        .addOptionDouble('L', "list-all", "list all matches")
-        .addOptionSingle('h', "show help")
-        .addOptionSingle('z', "regex match mode")
-        .addOptionDouble('Z', "regex-match", "Regex mode match")
-        .addOptionSingle('b', "glob mode")
-        .addOptionDouble('B', "glob", "glob mode")
-        .addOptionSingle('i', "glob exclude mode")
-        .addOptionDouble('I', "glob-exclude", "glob exclude mode")
-        .addOptionSingleValue('f', "filter expression")
-        .addOptionDoubleValue(EXPR, "expr", "filter expression")
-        .addOptionSingle('F', "literal pattern")
-        .addOptionDouble(FIXED_STRINGS, "fixed-strings", "literal pattern")
-        .addOptionDouble(IGNORE_CASE, "ignore-case", "case-insensitive patterns")
-        .addOptionDouble(SMART_CASE, "smart-case", "case sensitivity based on each pattern")
-        .addOptionDouble(FILES, "files", "print matching paths")
-        .addOptionSingle('0', "NUL-terminate paths")
-        .addOptionDouble(NULL_SEPARATOR, "null", "NUL-terminate paths")
-        .addOptionDouble('H', "help", "show help");
+    arg::Argz parser(argc, argv);
+    parser.addFlag('n', "dry-run mode")
+        .addFlag('n', "dry-run", "dry-run mode")
+        .addFlag('v', "verbose output")
+        .addFlag('v', "verbose", "verbose output")
+        .addFlag('a', "include hidden files")
+        .addFlag('a', "all", "include hidden files")
+        .addFlagValue('d', "max depth")
+        .addFlagValue('d', "depth", "max depth")
+        .addFlagValue('s', "size filter", accepts_negative_size)
+        .addFlagValue('s', "size", "size filter", accepts_negative_size)
+        .addFlagValue('m', "modification time filter")
+        .addFlagValue('m', "mtime", "modification time filter")
+        .addFlagValue('p', "permission filter", accepts_empty_filter)
+        .addFlagValue('p', "perm", "permission filter", accepts_empty_filter)
+        .addFlagValue('u', "user filter", accepts_empty_filter)
+        .addFlagValue('u', "user", "user filter", accepts_empty_filter)
+        .addFlagValue('g', "group filter", accepts_empty_filter)
+        .addFlagValue('g', "group", "group filter", accepts_empty_filter)
+        .addFlagValue('t', "type filter")
+        .addFlagValue('t', "type", "type filter")
+        .addFlagValue('x', "exclude pattern", accepts_empty_filter)
+        .addFlagValue('x', "exclude", "exclude pattern", accepts_empty_filter)
+        .addFlag('e', "stop on error")
+        .addFlag('e', "stop-on-error", "stop on error")
+        .addFlag('c', "confirm mode")
+        .addFlag('c', "confirm", "confirm mode")
+        .addFlagValue('j', "parallel jobs")
+        .addFlagValue('j', "jobs", "parallel jobs")
+        .addFlagValue('w', "shell path")
+        .addFlagValue('w', "shell", "shell path")
+        .addFlag('l', "list all matches")
+        .addFlag('l', "list-all", "list all matches")
+        .addFlag('h', "show help")
+        .addFlag('h', "help", "show help")
+        .addFlag('z', "regex match mode")
+        .addFlag('z', "regex-match", "Regex mode match")
+        .addFlag('b', "glob mode")
+        .addFlag('b', "glob", "glob mode")
+        .addFlag('i', "glob exclude mode")
+        .addFlag('i', "glob-exclude", "glob exclude mode")
+        .addFlagValue('f', "filter expression", accepts_empty_filter)
+        .addFlagValue('f', "expr", "filter expression", accepts_empty_filter)
+        .addFlag('F', "literal pattern")
+        .addFlag('F', "fixed-strings", "literal pattern")
+        .addFlag(IGNORE_CASE, "ignore-case", "case-insensitive patterns")
+        .addFlag(SMART_CASE, "smart-case", "case sensitivity based on each pattern")
+        .addFlag(FILES, "files", "print matching paths")
+        .addFlag('0', "NUL-terminate paths")
+        .addFlag('0', "null", "NUL-terminate paths");
 
     std::vector<std::string> positional;
 
     try {
-        Argument<std::string> arg;
-        int ret;
-        while ((ret = argz.proc(arg)) != -1) {
-            switch (ret) {
+        arg::Argument option;
+        while (parser >> option) {
+            switch (parser.flag) {
             case 'n':
-            case 'N':
                 opts.dry_run = true;
                 break;
             case 'v':
-            case 'V':
                 opts.verbose = true;
                 break;
             case 'a':
-            case 'A':
                 opts.hidden = true;
                 break;
             case 'd':
-            case 'D':
-                opts.max_depth = std::stoi(arg.arg_value);
+                opts.max_depth = parse_signed_integer(option.arg_value, "--depth");
                 break;
             case 's':
-            case 'S':
-                opts.size_filter = parse_size_filter(arg.arg_value);
+                opts.size_filter = parse_size_filter(option.arg_value);
                 break;
             case 'm':
-            case 'M':
-                opts.mtime_filter = parse_time_filter(arg.arg_value);
+                opts.mtime_filter = parse_time_filter(option.arg_value);
                 break;
             case 'p':
-            case 'P':
-                opts.perm_filter = arg.arg_value;
+                if (option.arg_value.empty())
+                    opts.perm_filter.reset();
+                else
+                    opts.perm_filter = parse_integer<mode_t>(option.arg_value, "--perm", 8);
                 break;
             case 'u':
-            case 'U':
-                opts.user_filter = arg.arg_value;
+                opts.user_filter = option.arg_value;
                 break;
             case 'g':
-            case 'G':
-                opts.group_filter = arg.arg_value;
+                opts.group_filter = option.arg_value;
                 break;
             case 't':
-            case 'T':
-                if (arg.arg_value == "f" || arg.arg_value == "d" || arg.arg_value == "l") {
-                    opts.type_filter = arg.arg_value[0];
+                if (option.arg_value == "f" || option.arg_value == "d" || option.arg_value == "l") {
+                    opts.type_filter = option.arg_value[0];
                 } else {
-                    print_error(std::format("invalid type '{}'. Use f (file), d (directory), or l (symlink).", arg.arg_value));
+                    print_error(std::format("invalid type '{}'. Use f (file), d (directory), or l (symlink).", option.arg_value));
                     return EXIT_FAILURE;
                 }
                 break;
             case 'x':
-            case 'X':
-                opts.exclude_pattern = arg.arg_value;
+                opts.exclude_pattern = option.arg_value;
                 break;
             case 'e':
-            case 'E':
                 opts.stop_on_error = true;
                 break;
             case 'c':
-            case 'C':
                 opts.confirm = true;
                 break;
             case 'j':
-            case 'J':
-                opts.jobs = std::stoi(arg.arg_value);
+                opts.jobs = parse_signed_integer(option.arg_value, "--jobs");
                 if (opts.jobs < 1)
                     opts.jobs = 1;
                 break;
-            case 'w':
-            case 'W': {
-                opts.shell = arg.arg_value;
+            case 'w': {
+                opts.shell = option.arg_value;
                 auto slash = opts.shell.rfind('/');
                 opts.shell_name = (slash != std::string::npos) ? opts.shell.substr(slash + 1) : opts.shell;
                 break;
             }
             case 'l':
-            case 'L':
                 opts.collect_all = true;
                 break;
             case 'h':
-            case 'H':
                 print_help(argv[0]);
                 return 0;
-            case 'Z':
             case 'z':
                 opts.mode = RegExMode::REGEX_MATCH;
                 break;
             case 'b':
-            case 'B':
                 opts.glob = true;
                 break;
             case 'i':
-            case 'I':
                 opts.glob_exclude = true;
                 break;
             case 'f':
-            case EXPR:
-                opts.expr_str = arg.arg_value;
+                opts.expr_str = option.arg_value;
                 break;
             case 'F':
-            case FIXED_STRINGS:
                 opts.fixed_strings = true;
                 break;
             case IGNORE_CASE:
@@ -1176,21 +1185,20 @@ int main(int argc, char **argv) {
                 opts.print_files = true;
                 break;
             case '0':
-            case NULL_SEPARATOR:
                 opts.null_separator = true;
                 break;
             case '-':
-                positional.push_back(arg.arg_value);
+                positional.push_back(option.arg_value);
                 break;
             }
         }
-    } catch (const ArgException<std::string> &e) {
+    } catch (const arg::ArgException<> &e) {
         print_error(e.text());
         return EXIT_FAILURE;
+    } catch (const std::logic_error &e) {
+        print_error(e.what());
+        return EXIT_FAILURE;
     }
-
-    if (options_end < argc)
-        positional.insert(positional.end(), argv + options_end + 1, argv + argc);
 
     if (opts.null_separator && !opts.print_files) {
         print_error("--null requires --files.");

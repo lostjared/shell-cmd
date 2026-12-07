@@ -325,7 +325,7 @@ find . -regex '.*\.txt$' -exec sh -c 'cp "$1" "/tmp/backup/$(basename "$1")"' _ 
 
 ## Project files
 
-The repository currently contains at least these top-level files: `CMakeLists.txt`, `Doxyfile`, `EXAMPLES.md`, `GUIDE.md`, `LICENSE`, `Makefile.cmd`, `README.md`, `argz.hpp`, and `cmd.cpp`.
+The repository currently contains at least these top-level files: `CMakeLists.txt`, `Doxyfile`, `EXAMPLES.md`, `GUIDE.md`, `LICENSE`, `Makefile.cmd`, `README.md`, `argx.hpp`, and `cmd.cpp`.
 
 ## Website
 

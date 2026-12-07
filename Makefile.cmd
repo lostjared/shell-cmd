@@ -16,3 +16,5 @@ clean:
 	rm -f $(PROGRAM) *.o
 install:
 	cp $(PROGRAM) /usr/local/bin
+
+cmd.o: argx.hpp
