@@ -2,7 +2,7 @@
 
 ## What Is shell-cmd?
 
-`shell-cmd` is a command-line utility written in C++23 that **recursively walks a directory tree**, finds files matching a **regex pattern**, and **executes a shell command for each match**. Think of it as a more ergonomic alternative to chaining `find` with `-exec` — you write a command template with numbered placeholders (`%0`, `%1`, `%2`, …) and `shell-cmd` fills them in and runs the command for every matched file.
+`shell-cmd` is a C++23 command-line utility that recursively finds paths matching a regex, glob, literal string, or filter expression. It can print the matching paths or run a shell command using placeholders such as `%0` for the filename and `%1` for the full path.
 
 ---
 
@@ -12,28 +12,26 @@
 
 ```
 1. Parse command-line options and positional arguments
-2. Recursively walk the target directory
-3. If --list-all mode (-l):
-   a. Collect all matching file paths into a list
-   b. Run the command template once with %0 = all matched paths joined by spaces
-4. Otherwise (default per-file mode):
-   a. For each file whose full path matches the regex:
-      i.  Substitute placeholders in the command template
-      ii. Fork a child process and execute the command via the configured shell
+2. Compile the search and exclude patterns or the filter expression
+3. Walk the target directory and apply the filters
+4. Handle each match according to the selected mode
+   - --files prints the path
+   - --list-all collects the path for a single command invocation after the walk
+   - Default mode substitutes the path into the command template and executes it
 ```
 
 ### Argument Parsing
 
-`shell-cmd` uses a custom header-only argument parser (`argz.hpp`). It separates **options** (short like `-n` or long like `--dry-run`) from **positional arguments**. All options support both forms. The positional arguments are, in order:
+`shell-cmd` uses a header-only argument parser (`argz.hpp`). See the options table for the available short and long forms. In command mode, positional arguments follow this order.
 
 | Position | Meaning |
 |----------|---------|
 | 1st | **Path** — the root directory to search |
 | 2nd | **Command template** — shell command with `%` placeholders |
-| 3rd | **Regex** — ECMAScript regex matched against the full file path (optional when `--expr` is used) |
+| 3rd | **Pattern** — ECMAScript regex by default, or a glob or literal string depending on the options |
 | 4th+ | **Extra arguments** — substituted into `%2`, `%3`, etc. |
 
-If fewer than three positional arguments are given (and `--expr` is not set), the program prints an error and the help text. When `--expr` is used, the regex argument is not required — only the path and command template are needed.
+Use `--expr` in place of the positional pattern. The first extra argument then follows the command template. In `--files` mode, pass the root directory followed by an optional pattern, or pass the root directory and supply `--expr`. Use `--` to treat everything that follows as positional.
 
 ### Directory Traversal
 
@@ -79,16 +77,15 @@ When **parallel mode** (`-j N`) is active, `proc_cmd()` forks child processes di
 
 ### Prerequisites
 
-- A C++23 compiler and standard library with formatted output and filesystem clock conversion support
-- CMake 3.10+ (for the CMake build)
+- A C++23 compiler and standard library with `<print>` and filesystem clock conversion support
+- CMake 3.20 or newer for the CMake build
 
 ### CMake Build (recommended)
 
 ```bash
 cd shell-cmd
-mkdir -p build && cd build
-cmake ..
-make
+cmake -S . -B build
+cmake --build build
 ```
 
 The compiled binary is at `build/shell-cmd`.
@@ -96,8 +93,7 @@ The compiled binary is at `build/shell-cmd`.
 ### System-Wide Install
 
 ```bash
-cd build
-sudo make install
+sudo cmake --install build
 ```
 
 This copies the binary to `/usr/local/bin` (or the system default `bin` directory).
@@ -114,7 +110,8 @@ sudo make -f Makefile.cmd install
 ## Usage Synopsis
 
 ```
-shell-cmd [options] <path> "<command %1 [%2 %3..]>" <regex> [extra_args..]
+shell-cmd [options] <path> "<command %1 [%2 %3..]>" <pattern> [extra_args..]
+shell-cmd --files [options] <path> [pattern]
 ```
 
 ### Options
@@ -123,6 +120,11 @@ shell-cmd [options] <path> "<command %1 [%2 %3..]>" <regex> [extra_args..]
 |-------|------|-------------|
 | `-z` | `--regex-match` | **Regex match** — use `regex_match` (full path must match) instead of `regex_search` |
 | `-b` | `--glob` | **Glob mode** — treat pattern as a glob (`*`, `?`) instead of regex |
+| | `--files` | Print matching paths without invoking a command |
+| `-0` | `--null` | End each path with a NUL byte in `--files` mode |
+| `-F` | `--fixed-strings` | Match the positional pattern as literal text |
+| | `--ignore-case` | Ignore case in all path patterns |
+| | `--smart-case` | Ignore case in each pattern that contains no ASCII uppercase letters |
 | `-n` | `--dry-run` | **Dry-run** — print each command but don’t execute it |
 | `-v` | `--verbose` | **Verbose** — print each command before executing it |
 | `-a` | `--all` | **All files** — include hidden files and directories |
@@ -136,12 +138,46 @@ shell-cmd [options] <path> "<command %1 [%2 %3..]>" <regex> [extra_args..]
 | `-t TYPE` | `--type TYPE` | **Type** — `f` (file), `d` (directory), `l` (symlink) |
 | `-x REGEX` | `--exclude REGEX` | **Exclude** — skip files/directories matching the regex |
 | `-i` | `--glob-exclude` | **Glob exclude** — treat the exclude pattern as a glob instead of regex |
-| `-f EXPR` | `--expr EXPR` | **Expression filter** — compose `glob()`, `regex()`, `regex_match()` with `and`/`or`/`not` (replaces the regex positional argument) |
+| `-f EXPR` | `--expr EXPR` | Compose `glob()`, `regex()`, and `regex_match()` with `and`/`or`/`not` in place of the positional pattern |
 | `-e` | `--stop-on-error` | **Stop on error** — halt on first command failure |
 | `-c` | `--confirm` | **Confirm** — prompt yes/no before each command |
 | `-j N` | `--jobs N` | **Parallel** — run N commands concurrently (default: 1) |
 | `-w SHELL` | `--shell SHELL` | **Shell** — shell to use for execution (default: `/bin/bash`) |
 | `-h` | `--help` | **Help** — show usage information |
+| | `--` | Treat all remaining arguments as positional |
+
+---
+
+## List Paths and Pass Them to Other Programs
+
+`--files` uses the same path, depth, exclude, hidden-file, and metadata filters as command mode. Omit the pattern to list all eligible files. Use `--type d` to list directories.
+
+```bash
+# List files under src
+shell-cmd --files src
+
+# List C++ sources and headers outside directories named build
+shell-cmd --files --glob-exclude -x build . --expr 'glob("*.cpp") or glob("*.hpp")'
+
+# Count lines in matching files, including filenames with spaces or newlines
+shell-cmd --files -0 --glob . '*.cpp' | xargs -0 -r wc -l --
+```
+
+The default output is one path per line. With `-0`, each path ends with a NUL byte so a tool such as `xargs -0` can read filenames containing newlines. An empty result exits successfully. Command execution options such as `--dry-run` and `--jobs` have no effect in listing mode. Use `--list-all` on its own when you want a single command invocation with all matched paths substituted into `%0`.
+
+## Match Literal Text and Control Case
+
+`-F` searches the full path for literal text. Combine it with `-z` to require an exact match of the full path. Choose one of `-F`, `--glob`, or `--expr` for the search pattern.
+
+Matching is case-sensitive by default. `--ignore-case` makes every pattern case-insensitive. `--smart-case` checks each pattern for ASCII uppercase letters and makes lowercase patterns case-insensitive. This applies to the search and exclude patterns and to each predicate in `--expr`. The last case option wins when both are supplied.
+
+```bash
+# Find paths containing [draft], [DRAFT], or other case variants
+shell-cmd --files -F --smart-case . '[draft]'
+
+# Match a pattern that starts with a dash
+shell-cmd --files -F -- . '-draft'
+```
 
 ---
 
@@ -588,7 +624,8 @@ If you're familiar with `find . -exec`, here's how `shell-cmd` compares:
 | **Filename placeholder** | `%0` gives the filename without the path | No equivalent — requires `sh -c` + `basename` |
 | **Full path placeholder** | `%1` | `{}` |
 | **Extra arguments** | `%2`, `%3`, … with validation | Not supported — use shell variables |
-| **Pattern matching** | ECMAScript regex on the full path | Glob (`-name`) or implementation-varying `-regex` |
+| **Pattern matching** | Regex, glob, literal text, or a filter expression on the full path | Glob (`-name`) or implementation-varying `-regex` |
+| **Path listing** | `--files` with optional NUL delimiters (`-0`) | `-print` or `-print0` |
 | **Dry-run** | Built-in `-n` flag | No native support |
 | **Verbose mode** | Built-in `-v` flag | No native support |
 | **Filtering by metadata** | Size (`-s`/`--size`), time (`-m`/`--mtime`), permissions (`-p`/`--perm`), owner (`-u`/`--user`), group (`-g`/`--group`), type (`-t`/`--type`) | Size, time, permissions, ownership, type, boolean logic |
@@ -669,7 +706,9 @@ DEST=/mnt/backup/music find ~/Music -regex '.*\.mp3$' -exec sh -c 'cp "$1" "$DES
 
 | Scenario | Behavior |
 |----------|----------|
-| Fewer than 3 positional arguments | Prints error + help text, exits |
+| Missing required command-mode arguments | Prints an error and usage help, then exits |
+| Missing root directory argument in `--files` mode | Prints an error, then exits |
+| No matches in `--files` mode | Produces empty output and exits successfully |
 | Directory can't be opened | Prints error with path, exits |
 | Extra argument has no matching placeholder | Prints error naming the missing `%N`, exits |
 | Command fails (non-zero exit) | Next file is processed unless `-e` / `--stop-on-error` is set |
