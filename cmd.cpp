@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <format>
 #include <grp.h>
 #include <iostream>
@@ -123,6 +124,8 @@ struct Options {
     bool fixed_strings = false;               ///< Treat the positional pattern as literal text.
     bool print_files = false;                 ///< Print paths without invoking a shell.
     bool null_separator = false;              ///< Terminate printed paths with a NUL byte.
+    std::optional<std::string> content_pattern; ///< Regex matched against each line of a file.
+    bool line_number = false;                 ///< List a record for each matching line.
 };
 
 static Options opts; ///< Global runtime options.
@@ -132,6 +135,7 @@ struct Stats {
     int files_matched = 0;   ///< Number of entries that matched all filters.
     int commands_run = 0;    ///< Number of commands executed (or printed in dry-run).
     int commands_failed = 0; ///< Number of commands that returned non-zero.
+    bool content_read_failed = false; ///< Whether a file could not be searched.
 };
 
 static Stats stats;                           ///< Global execution statistics.
@@ -472,6 +476,7 @@ struct PathMatcher {
     std::optional<std::regex> include;
     std::optional<std::regex> exclude;
     std::unique_ptr<ExprNode> expression;
+    std::optional<std::regex> content;
 
     bool matches(const std::string &path) const {
         if (expression)
@@ -695,6 +700,48 @@ std::string replace_string(std::string orig, const std::string &with, const std:
     return orig;
 }
 
+/// Search an eligible regular file, stopping after its first match in per-file modes.
+template <typename Visitor>
+static bool search_content(const fs::directory_entry &entry, const std::string &fullpath,
+                           const std::regex &pattern, const Visitor &visit) {
+    std::error_code ec;
+    if (!entry.is_regular_file(ec))
+        return true;
+
+    std::ifstream file(entry.path(), std::ios::binary);
+    if (!file) {
+        print_error(std::format("could not open file for content search: {}", fullpath));
+        stats.content_read_failed = true;
+        return true;
+    }
+
+    size_t line_number = 0;
+    bool matched = false;
+    std::string line;
+    while (!interrupted && std::getline(file, line)) {
+        ++line_number;
+        if (line.ends_with('\r'))
+            line.pop_back();
+        if (!std::regex_search(line, pattern))
+            continue;
+        if (!matched) {
+            ++stats.files_matched;
+            matched = true;
+        }
+        if (!visit(fullpath, line_number))
+            return false;
+        if (!opts.line_number)
+            return true;
+    }
+    if (interrupted)
+        return false;
+    if (file.bad() || !file.eof()) {
+        print_error(std::format("could not read file for content search: {}", fullpath));
+        stats.content_read_failed = true;
+    }
+    return true;
+}
+
 /// Walk the tree depth-first and visit each entry that passes all filters.
 template <typename Visitor>
 static bool walk_matches(const fs::path &path, const PathMatcher &matcher, const Visitor &visit, int depth = 0) {
@@ -720,9 +767,14 @@ static bool walk_matches(const fs::path &path, const PathMatcher &matcher, const
         if (candidate) {
             auto fullpath = entry.path().string();
             if (matcher.matches(fullpath) && matches_filters(entry)) {
-                stats.files_matched++;
-                if (!visit(fullpath))
-                    return false;
+                if (matcher.content) {
+                    if (!search_content(entry, fullpath, *matcher.content, visit))
+                        return false;
+                } else {
+                    ++stats.files_matched;
+                    if (!visit(fullpath, 0))
+                        return false;
+                }
             }
         }
 
@@ -980,13 +1032,16 @@ void print_help(const char *prog) {
         << "  " << g << "-z, --regex-match" << r << "   Use regex_match instead of search\n"
         << "  " << g << "-b, --glob" << r << "          Treat pattern as a glob (*, ?) instead of regex\n"
         << "  " << g << "-F, --fixed-strings" << r << " Treat the positional pattern as literal text\n"
-        << "  " << g << "--ignore-case" << r << "      Ignore case in all path patterns\n"
+        << "  " << g << "--ignore-case" << r << "      Ignore case in path and content patterns\n"
         << "  " << g << "--smart-case" << r << "       Ignore case in each pattern with no ASCII uppercase letters\n"
         << "                     The last case option wins if both are supplied\n"
         << "  " << g << "--files" << r << "            Print matching paths without running a command\n"
         << "                     Omit the pattern to list all paths that pass the filters\n"
         << "                     An empty result is successful. Incompatible with --list-all\n"
-        << "  " << g << "-0, --null" << r << "          With --files, terminate each path with NUL instead of newline\n"
+        << "  " << g << "--contains REGEX" << r << "   Keep files with a line matching the content regex\n"
+        << "  " << g << "--line-number" << r << "      With --contains, print path:line for each match (1-based)\n"
+        << "                     Implies --files\n"
+        << "  " << g << "-0, --null" << r << "          With --files, terminate each record with NUL instead of newline\n"
         << "  " << g << "-n, --dry-run" << r << "       dry-run, print commands without executing\n"
         << "  " << g << "-v, --verbose" << r << "       verbose, print each command before running\n"
         << "  " << g << "-a, --all" << r << "           include hidden files/directories\n"
@@ -1013,6 +1068,7 @@ void print_help(const char *prog) {
         << "Option values can be separate or attached, for example -d1 and --depth=1.\n"
         << "Short flags can be grouped, for example -a0 with --files.\n\n"
         << "example: " << prog << " --files --smart-case . '\\.cpp$'\n"
+        << "         " << prog << " --contains 'TODO|FIXME' --line-number . '\\.cpp$'\n"
         << "         " << prog << " --files -0 --glob . '*.cpp' | xargs -0 -r wc -l --\n";
 }
 
@@ -1036,7 +1092,9 @@ int main(int argc, char **argv) {
     enum LongOption {
         IGNORE_CASE = 256,
         SMART_CASE,
-        FILES
+        FILES,
+        CONTAINS,
+        LINE_NUMBER
     };
 
     arg::Argz parser(argc, argv);
@@ -1087,6 +1145,8 @@ int main(int argc, char **argv) {
         .addFlag(IGNORE_CASE, "ignore-case", "case-insensitive patterns")
         .addFlag(SMART_CASE, "smart-case", "case sensitivity based on each pattern")
         .addFlag(FILES, "files", "print matching paths")
+        .addFlagValue(CONTAINS, "contains", "content regex", accepts_empty_filter)
+        .addFlag(LINE_NUMBER, "line-number", "print matching line numbers")
         .addFlag('0', "NUL-terminate paths")
         .addFlag('0', "null", "NUL-terminate paths");
 
@@ -1184,6 +1244,12 @@ int main(int argc, char **argv) {
             case FILES:
                 opts.print_files = true;
                 break;
+            case CONTAINS:
+                opts.content_pattern = option.arg_value;
+                break;
+            case LINE_NUMBER:
+                opts.line_number = true;
+                break;
             case '0':
                 opts.null_separator = true;
                 break;
@@ -1200,6 +1266,13 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
+    if (opts.line_number) {
+        if (!opts.content_pattern) {
+            print_error("--line-number requires --contains.");
+            return EXIT_FAILURE;
+        }
+        opts.print_files = true;
+    }
     if (opts.null_separator && !opts.print_files) {
         print_error("--null requires --files.");
         return EXIT_FAILURE;
@@ -1245,19 +1318,30 @@ int main(int argc, char **argv) {
             matcher.exclude.emplace(opts.glob_exclude ? glob_to_regex(pattern) : pattern,
                                     regex_flags(pattern));
         }
+        if (opts.content_pattern) {
+            try {
+                matcher.content.emplace(*opts.content_pattern, regex_flags(*opts.content_pattern));
+            } catch (const std::regex_error &e) {
+                print_error(std::format("invalid --contains regex: {}", e.what()));
+                return EXIT_FAILURE;
+            }
+        }
 
         if (opts.print_files) {
-            walk_matches(path, matcher, [](const std::string &fullpath) {
-                std::cout << fullpath << (opts.null_separator ? '\0' : '\n');
+            walk_matches(path, matcher, [](const std::string &fullpath, size_t line_number) {
+                std::cout << fullpath;
+                if (opts.line_number)
+                    std::cout << ':' << line_number;
+                std::cout << (opts.null_separator ? '\0' : '\n');
                 return std::cout.good();
             });
             if (interrupted)
                 return 130;
             if (!std::cout.flush()) {
-                print_error("could not write matching paths.");
+                print_error("could not write search results.");
                 return EXIT_FAILURE;
             }
-            return EXIT_SUCCESS;
+            return stats.content_read_failed ? EXIT_FAILURE : EXIT_SUCCESS;
         }
 
         const auto &input = positional[1];
@@ -1276,18 +1360,20 @@ int main(int argc, char **argv) {
         }
         if (opts.collect_all) {
             std::vector<std::string> files;
-            walk_matches(path, matcher, [&files](const std::string &fullpath) {
+            walk_matches(path, matcher, [&files](const std::string &fullpath, size_t) {
                 files.push_back(fullpath);
                 return true;
             });
             if (interrupted)
                 return 130;
+            if (matcher.content && files.empty())
+                return stats.content_read_failed ? EXIT_FAILURE : EXIT_SUCCESS;
             std::string all_files = join(files);
             if (proc_cmd(input, args, all_files)) {
                 if (opts.verbose) {
                     std::cout << std::format("Success command file list: {} .\n", all_files);
                 }
-                return EXIT_SUCCESS;
+                return stats.content_read_failed ? EXIT_FAILURE : EXIT_SUCCESS;
             } else {
                 std::cout << "List all command failed.\n";
                 return EXIT_FAILURE;
@@ -1295,7 +1381,7 @@ int main(int argc, char **argv) {
             return EXIT_SUCCESS;
         }
 
-        walk_matches(path, matcher, [&input, &args](const std::string &fullpath) {
+        walk_matches(path, matcher, [&input, &args](const std::string &fullpath, size_t) {
             args[0] = fullpath;
             return proc_cmd(input, args);
         });
@@ -1340,5 +1426,5 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
-    return stats.commands_failed > 0 ? EXIT_FAILURE : 0;
+    return stats.commands_failed > 0 || stats.content_read_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

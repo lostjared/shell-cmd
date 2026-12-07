@@ -121,9 +121,11 @@ shell-cmd --files [options] <path> [pattern]
 | `-z` | `--regex-match` | **Regex match** — use `regex_match` (full path must match) instead of `regex_search` |
 | `-b` | `--glob` | **Glob mode** — treat pattern as a glob (`*`, `?`) instead of regex |
 | | `--files` | Print matching paths without invoking a command |
-| `-0` | `--null` | End each path with a NUL byte in `--files` mode |
+| `-0` | `--null` | End each output record with a NUL byte in `--files` mode |
+| | `--contains REGEX` | Keep files with a line matching the content regex |
+| | `--line-number` | With `--contains`, print each matching line as `path:line`. Implies `--files` |
 | `-F` | `--fixed-strings` | Match the positional pattern as literal text |
-| | `--ignore-case` | Ignore case in all path patterns |
+| | `--ignore-case` | Ignore case in path and content patterns |
 | | `--smart-case` | Ignore case in each pattern that contains no ASCII uppercase letters |
 | `-n` | `--dry-run` | **Dry-run** — print each command but don’t execute it |
 | `-v` | `--verbose` | **Verbose** — print each command before executing it |
@@ -169,7 +171,7 @@ The default output is one path per line. With `-0`, each path ends with a NUL by
 
 `-F` searches the full path for literal text. Combine it with `-z` to require an exact match of the full path. Choose one of `-F`, `--glob`, or `--expr` for the search pattern.
 
-Matching is case-sensitive by default. `--ignore-case` makes every pattern case-insensitive. `--smart-case` checks each pattern for ASCII uppercase letters and makes lowercase patterns case-insensitive. This applies to the search and exclude patterns and to each predicate in `--expr`. The last case option wins when both are supplied.
+Matching is case-sensitive by default. `--ignore-case` makes every pattern case-insensitive. `--smart-case` makes patterns without ASCII uppercase letters case-insensitive. This applies to path, exclude, and content patterns and to each predicate in `--expr`. The last case option wins when both are supplied.
 
 ```bash
 # Find paths containing [draft], [DRAFT], or other case variants
@@ -178,6 +180,20 @@ shell-cmd --files -F --smart-case . '[draft]'
 # Match a pattern that starts with a dash
 shell-cmd --files -F -- . '-draft'
 ```
+
+## Search Inside Matching Files
+
+`--contains REGEX` searches eligible regular files one line at a time after the path and metadata checks. The content pattern supports ECMAScript regex syntax. Case options apply to both content and path matching.
+
+```bash
+# List Python files containing a line that defines a test
+shell-cmd --files --contains '^[[:space:]]*def test_' --glob src '*.py'
+
+# Print the 1-based line number of every match as path:line
+shell-cmd --contains '^[[:space:]]*def test_' --line-number --glob src '*.py'
+```
+
+Each matching line produces one record with `--line-number`. In ordinary listing and command modes, each file matches at most once. `--list-all` collects the matching files and skips the command when the search finds none. Add `-0` to listing mode to keep record boundaries unambiguous when filenames contain newlines.
 
 ---
 

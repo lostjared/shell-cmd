@@ -44,10 +44,12 @@ Pass option values separately (`-d 1`, `--depth 1`) or attach them (`-d1`, `--de
 | `-z` | `--regex-match` | Use `regex_match` (entire path must match) instead of the default `regex_search` (substring match) |
 | `-b` | `--glob` | Treat the search pattern as a glob (`*`, `?`, `[...]`) instead of regex |
 | `-F` | `--fixed-strings` | Match the positional pattern as literal text |
-| | `--ignore-case` | Ignore case in all path patterns |
+| | `--ignore-case` | Ignore case in path and content patterns |
 | | `--smart-case` | Ignore case in each pattern that contains no ASCII uppercase letters |
 | | `--files` | Print matching paths without executing a command |
-| `-0` | `--null` | Terminate each path with a NUL byte in `--files` mode |
+| | `--contains REGEX` | Keep files with at least one line matching the content regex |
+| | `--line-number` | With `--contains`, print one `path:line` record per matching line. Implies `--files` |
+| `-0` | `--null` | Terminate each output record with a NUL byte in `--files` mode |
 | `-i` | `--glob-exclude` | Treat the exclude pattern (`-x`) as a glob instead of regex |
 | `-f EXPR` | `--expr EXPR` | Compose `glob()`, `regex()`, and `regex_match()` with `and`/`or`/`not` to replace the positional pattern |
 | `-n` | `--dry-run` | Dry-run — print commands without executing |
@@ -83,7 +85,24 @@ shell-cmd --files --glob-exclude --exclude build .
 shell-cmd --files -0 --glob . '*.cpp' | xargs -0 -r wc -l --
 ```
 
-`--files` writes one path per line by default and exits successfully when there are no matches. `-0` emits the original path followed by a NUL byte, so path names containing newlines remain unambiguous. `--files` cannot be combined with `--list-all`. Execution options such as `--dry-run` and `--jobs` have no effect in this mode.
+`--files` writes one path per line by default and exits successfully when there are no matches. `-0` ends each record with a NUL byte, so paths containing newlines remain unambiguous. `--files` cannot be combined with `--list-all`. Execution options such as `--dry-run` and `--jobs` have no effect in this mode.
+
+## Search File Contents
+
+`--contains REGEX` checks regular files after applying the path and metadata filters. It searches each line with an ECMAScript regex and applies `--ignore-case` or `--smart-case` if supplied. Use `^` and `$` to anchor the content regex to the start and end of a line. `--glob`, `--fixed-strings`, and `--regex-match` control path matching.
+
+```bash
+# List .cpp files containing TODO or FIXME
+shell-cmd --files --contains 'TODO|FIXME' --glob . '*.cpp'
+
+# Print every matching line number in the form ./src/main.cpp:42
+shell-cmd --contains 'TODO|FIXME' --line-number --glob . '*.cpp'
+
+# Run a command once per matching file
+shell-cmd --contains 'TODO|FIXME' . "wc -l %1" '\.cpp$'
+```
+
+`--line-number` starts counting at 1 and prints each matching line once, even if the regex matches several times on that line. Add `-0` to write NUL-terminated `path:line` records. In command mode, the program searches for the first matching line in each file. With `--list-all`, it runs the batch command only when at least one file matches. File open and read errors produce a diagnostic and a failing exit status.
 
 ## Pattern Matching Modes
 
@@ -159,7 +178,7 @@ shell-cmd --glob --regex-match . "echo %1" "*cmake*"
 
 `-F` / `--fixed-strings` searches the full path for literal text. It works with `--regex-match` to require a full-path match. Choose either fixed strings, `--glob`, or `--expr` for the search pattern.
 
-Matching is case-sensitive by default. `--ignore-case` makes matching case-insensitive. `--smart-case` examines each pattern individually, including the exclude pattern and each `--expr` predicate. A pattern containing an ASCII uppercase letter is case-sensitive. If both case options are supplied, the last one wins.
+Matching is case-sensitive by default. `--ignore-case` makes matching case-insensitive. `--smart-case` examines each pattern individually, including the content pattern, the exclude pattern, and each `--expr` predicate. A pattern containing an ASCII uppercase letter is case-sensitive. If both case options are supplied, the last one wins.
 
 ```bash
 # Find paths containing [draft], including [DRAFT]
@@ -434,7 +453,8 @@ The program recursively walks the specified directory using `std::filesystem`. F
 2. The **exclude pattern** (`-x`) is tested against the entry's filename. If it matches, the entry (and its subtree, if a directory) is skipped.
 3. The search pattern or expression is tested against the entry's full path, if supplied.
 4. All active **metadata filters** (size, mtime, permissions, owner, group, type) are applied.
-5. If everything passes, `--files` prints the path. Command mode substitutes the placeholders and executes the command through the configured shell.
+5. If `--contains` is supplied, each eligible regular file is searched for matching lines.
+6. Listing mode prints paths or line numbers. Command mode substitutes the placeholders and executes the command through the configured shell.
 
 Glob patterns are converted to anchored regex before matching begins. With `--regex-match`, the search pattern must match the entire path and any exclude pattern must match the entire filename.
 
