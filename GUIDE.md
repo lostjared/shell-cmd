@@ -123,7 +123,7 @@ shell-cmd --files [options] <path> [pattern]
 | | `--files` | Print matching paths without invoking a command |
 | `-0` | `--null` | End each output record with a NUL byte in `--files` mode |
 | | `--contains REGEX` | Keep files with a line matching the content regex |
-| | `--line-number` | With `--contains`, print each matching line as `path:line`. Implies `--files` |
+| | `--line-number` | With `--contains`, print each matching line as `path:line:text`. Implies `--files` |
 | `-F` | `--fixed-strings` | Match the positional pattern as literal text |
 | | `--ignore-case` | Ignore case in path and content patterns |
 | | `--smart-case` | Ignore case in each pattern that contains no ASCII uppercase letters |
@@ -189,11 +189,11 @@ shell-cmd --files -F -- . '-draft'
 # List Python files containing a line that defines a test
 shell-cmd --files --contains '^[[:space:]]*def test_' --glob src '*.py'
 
-# Print the 1-based line number of every match as path:line
+# Print each matching line as path:line:text, with line numbering starting at 1
 shell-cmd --contains '^[[:space:]]*def test_' --line-number --glob src '*.py'
 ```
 
-Each matching line produces one record with `--line-number`. In ordinary listing and command modes, each file matches at most once. `--list-all` collects the matching files and skips the command when the search finds none. Add `-0` to listing mode to keep record boundaries unambiguous when filenames contain newlines.
+Each matching line produces one record with `--line-number`, including the full line text. In ordinary listing and command modes, each file matches at most once. `--list-all` collects the matching files and skips the command when the search finds none. Add `-0` to listing mode to keep record boundaries unambiguous when filenames contain newlines. In this format, the line text escapes NUL bytes as `\0` and backslashes as `\\`.
 
 ---
 

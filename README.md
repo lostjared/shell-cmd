@@ -48,7 +48,7 @@ Pass option values separately (`-d 1`, `--depth 1`) or attach them (`-d1`, `--de
 | | `--smart-case` | Ignore case in each pattern that contains no ASCII uppercase letters |
 | | `--files` | Print matching paths without executing a command |
 | | `--contains REGEX` | Keep files with at least one line matching the content regex |
-| | `--line-number` | With `--contains`, print one `path:line` record per matching line. Implies `--files` |
+| | `--line-number` | With `--contains`, print each matching line as `path:line:text`. Implies `--files` |
 | `-0` | `--null` | Terminate each output record with a NUL byte in `--files` mode |
 | `-i` | `--glob-exclude` | Treat the exclude pattern (`-x`) as a glob instead of regex |
 | `-f EXPR` | `--expr EXPR` | Compose `glob()`, `regex()`, and `regex_match()` with `and`/`or`/`not` to replace the positional pattern |
@@ -95,14 +95,14 @@ shell-cmd --files -0 --glob . '*.cpp' | xargs -0 -r wc -l --
 # List .cpp files containing TODO or FIXME
 shell-cmd --files --contains 'TODO|FIXME' --glob . '*.cpp'
 
-# Print every matching line number in the form ./src/main.cpp:42
+# Print the path, line number, and full text like grep -En
 shell-cmd --contains 'TODO|FIXME' --line-number --glob . '*.cpp'
 
 # Run a command once per matching file
 shell-cmd --contains 'TODO|FIXME' . "wc -l %1" '\.cpp$'
 ```
 
-`--line-number` starts counting at 1 and prints each matching line once, even if the regex matches several times on that line. Add `-0` to write NUL-terminated `path:line` records. In command mode, the program searches for the first matching line in each file. With `--list-all`, it runs the batch command only when at least one file matches. File open and read errors produce a diagnostic and a failing exit status.
+`--line-number` starts counting at 1 and prints each matching line once, even if the regex matches several times on that line. For example, `./src/main.cpp:42:// TODO: add validation`. Add `-0` for NUL-terminated records. With `-0`, the line text escapes NUL bytes as `\0` and backslashes as `\\`. In command mode, the program searches for the first matching line in each file. With `--list-all`, it runs the batch command only when at least one file matches. File open and read errors produce a diagnostic and a failing exit status.
 
 ## Pattern Matching Modes
 
@@ -454,7 +454,7 @@ The program recursively walks the specified directory using `std::filesystem`. F
 3. The search pattern or expression is tested against the entry's full path, if supplied.
 4. All active **metadata filters** (size, mtime, permissions, owner, group, type) are applied.
 5. If `--contains` is supplied, each eligible regular file is searched for matching lines.
-6. Listing mode prints paths or line numbers. Command mode substitutes the placeholders and executes the command through the configured shell.
+6. Listing mode prints paths or numbered matching lines. Command mode substitutes the placeholders and executes the command through the configured shell.
 
 Glob patterns are converted to anchored regex before matching begins. With `--regex-match`, the search pattern must match the entire path and any exclude pattern must match the entire filename.
 

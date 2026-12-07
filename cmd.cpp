@@ -728,7 +728,7 @@ static bool search_content(const fs::directory_entry &entry, const std::string &
             ++stats.files_matched;
             matched = true;
         }
-        if (!visit(fullpath, line_number))
+        if (!visit(fullpath, line_number, std::string_view(line)))
             return false;
         if (!opts.line_number)
             return true;
@@ -772,7 +772,7 @@ static bool walk_matches(const fs::path &path, const PathMatcher &matcher, const
                         return false;
                 } else {
                     ++stats.files_matched;
-                    if (!visit(fullpath, 0))
+                    if (!visit(fullpath, 0, std::string_view{}))
                         return false;
                 }
             }
@@ -782,6 +782,25 @@ static bool walk_matches(const fs::path &path, const PathMatcher &matcher, const
             return false;
     }
     return true;
+}
+
+static bool print_match(const std::string &path, size_t line_number, std::string_view line) {
+    std::cout << path;
+    if (opts.line_number) {
+        std::cout << ':' << line_number << ':';
+        if (opts.null_separator) {
+            // Preserve NUL as a record delimiter while keeping escapes reversible.
+            constexpr std::string_view special{"\\\0", 2};
+            for (auto pos = line.find_first_of(special); pos != std::string_view::npos;
+                 pos = line.find_first_of(special)) {
+                std::cout << line.substr(0, pos) << (line[pos] == '\0' ? "\\0" : "\\\\");
+                line.remove_prefix(pos + 1);
+            }
+        }
+        std::cout << line;
+    }
+    std::cout << (opts.null_separator ? '\0' : '\n');
+    return std::cout.good();
 }
 
 /**
@@ -1039,9 +1058,10 @@ void print_help(const char *prog) {
         << "                     Omit the pattern to list all paths that pass the filters\n"
         << "                     An empty result is successful. Incompatible with --list-all\n"
         << "  " << g << "--contains REGEX" << r << "   Keep files with a line matching the content regex\n"
-        << "  " << g << "--line-number" << r << "      With --contains, print path:line for each match (1-based)\n"
+        << "  " << g << "--line-number" << r << "      With --contains, print path:line:text (1-based)\n"
         << "                     Implies --files\n"
         << "  " << g << "-0, --null" << r << "          With --files, terminate each record with NUL instead of newline\n"
+        << "                     In line text, escape NUL as \\0 and backslash as \\\\\n"
         << "  " << g << "-n, --dry-run" << r << "       dry-run, print commands without executing\n"
         << "  " << g << "-v, --verbose" << r << "       verbose, print each command before running\n"
         << "  " << g << "-a, --all" << r << "           include hidden files/directories\n"
@@ -1146,7 +1166,7 @@ int main(int argc, char **argv) {
         .addFlag(SMART_CASE, "smart-case", "case sensitivity based on each pattern")
         .addFlag(FILES, "files", "print matching paths")
         .addFlagValue(CONTAINS, "contains", "content regex", accepts_empty_filter)
-        .addFlag(LINE_NUMBER, "line-number", "print matching line numbers")
+        .addFlag(LINE_NUMBER, "line-number", "print matching lines with line numbers")
         .addFlag('0', "NUL-terminate paths")
         .addFlag('0', "null", "NUL-terminate paths");
 
@@ -1328,13 +1348,7 @@ int main(int argc, char **argv) {
         }
 
         if (opts.print_files) {
-            walk_matches(path, matcher, [](const std::string &fullpath, size_t line_number) {
-                std::cout << fullpath;
-                if (opts.line_number)
-                    std::cout << ':' << line_number;
-                std::cout << (opts.null_separator ? '\0' : '\n');
-                return std::cout.good();
-            });
+            walk_matches(path, matcher, print_match);
             if (interrupted)
                 return 130;
             if (!std::cout.flush()) {
@@ -1360,7 +1374,7 @@ int main(int argc, char **argv) {
         }
         if (opts.collect_all) {
             std::vector<std::string> files;
-            walk_matches(path, matcher, [&files](const std::string &fullpath, size_t) {
+            walk_matches(path, matcher, [&files](const std::string &fullpath, size_t, std::string_view) {
                 files.push_back(fullpath);
                 return true;
             });
@@ -1381,7 +1395,7 @@ int main(int argc, char **argv) {
             return EXIT_SUCCESS;
         }
 
-        walk_matches(path, matcher, [&input, &args](const std::string &fullpath, size_t) {
+        walk_matches(path, matcher, [&input, &args](const std::string &fullpath, size_t, std::string_view) {
             args[0] = fullpath;
             return proc_cmd(input, args);
         });
