@@ -1,10 +1,10 @@
 # shell-cmd
 
-Recursively find files matching a regex pattern and execute a shell command for each match.
+Recursively find paths matching a pattern, then list them or execute a shell command for each match.
 
 ## Build
 
-Requires C++20 (GCC 13+, Clang 16+).
+Requires a C++23 compiler and standard library with `<print>` and filesystem clock conversion support. The CMake build requires CMake 3.20 or newer.
 
 ```bash
 mkdir -p build && cd build
@@ -21,7 +21,8 @@ sudo make install
 ## Usage
 
 ```
-shell-cmd [options] path "command %1 [%2 %3..]" regex [extra_args..]
+shell-cmd [options] path "command %1 [%2 %3..]" pattern [extra_args..]
+shell-cmd --files [options] path [pattern]
 ```
 
 ### Placeholders
@@ -40,8 +41,13 @@ shell-cmd [options] path "command %1 [%2 %3..]" regex [extra_args..]
 |-------|------|-------------|
 | `-z` | `--regex-match` | Use `regex_match` (entire path must match) instead of the default `regex_search` (substring match) |
 | `-b` | `--glob` | Treat the search pattern as a glob (`*`, `?`, `[...]`) instead of regex |
+| `-F` | `--fixed-strings` | Match the positional pattern as literal text |
+| | `--ignore-case` | Ignore case in all path patterns |
+| | `--smart-case` | Ignore case in each pattern that contains no ASCII uppercase letters |
+| | `--files` | Print matching paths without executing a command |
+| `-0` | `--null` | Terminate each path with a NUL byte in `--files` mode |
 | `-i` | `--glob-exclude` | Treat the exclude pattern (`-x`) as a glob instead of regex |
-| `-f EXPR` | `--expr EXPR` | Expression filter — compose `glob()`, `regex()`, `regex_match()` with `and`/`or`/`not` (replaces the regex positional argument) |
+| `-f EXPR` | `--expr EXPR` | Compose `glob()`, `regex()`, and `regex_match()` with `and`/`or`/`not` to replace the positional pattern |
 | `-n` | `--dry-run` | Dry-run — print commands without executing |
 | `-v` | `--verbose` | Verbose — print each command before running |
 | `-a` | `--all` | Include hidden files and directories |
@@ -59,12 +65,27 @@ shell-cmd [options] path "command %1 [%2 %3..]" regex [extra_args..]
 | `-j N` | `--jobs N` | Run N commands in parallel (default: 1) |
 | `-w SHELL` | `--shell SHELL` | Shell to use for execution (default: `/bin/bash`) |
 | `-h` | `--help` | Show help |
+| | `--` | Treat all remaining arguments as positional |
 
 ---
 
+## Listing Matching Paths
+
+Use `--files` to see what matches or feed the paths to another program. The existing path, hidden-file, exclude, depth, and metadata filters apply. Omit the pattern to list every eligible file, or use `--expr` in its place. Use `--type d` to list matching directories.
+
+```bash
+# List visible files and skip the build directory
+shell-cmd --files --glob-exclude --exclude build .
+
+# Count lines in matching source files, including paths with spaces or newlines
+shell-cmd --files -0 --glob . '*.cpp' | xargs -0 -r wc -l --
+```
+
+`--files` writes one path per line by default and exits successfully when there are no matches. `-0` emits the original path followed by a NUL byte, so path names containing newlines remain unambiguous. `--files` cannot be combined with `--list-all`. Execution options such as `--dry-run` and `--jobs` have no effect in this mode.
+
 ## Pattern Matching Modes
 
-`shell-cmd` supports three independent switches that control how the search pattern and exclude pattern are interpreted. They can be combined freely.
+Patterns apply to paths. Use a positional regex, glob, or literal pattern, or replace it with `--expr`.
 
 ### Default: Regex Search
 
@@ -101,8 +122,8 @@ With `-b`, write familiar shell wildcard patterns instead of regex. Glob metacha
 
 | Glob | Meaning | Regex equivalent |
 |------|---------|-----------------|
-| `*` | Match any number of characters | `.*` |
-| `?` | Match exactly one character | `.` |
+| `*` | Match any number of characters, including newlines | `[\s\S]*` |
+| `?` | Match exactly one character, including a newline | `[\s\S]` |
 | `[abc]` | Match one of the listed characters | `[abc]` |
 | `[!abc]` or `[^abc]` | Match any character not listed | `[^abc]` |
 
@@ -130,6 +151,20 @@ When both `-b` and `-z` are active, the glob is converted to regex and then full
 
 ```bash
 shell-cmd --glob --regex-match . "echo %1" "*cmake*"
+```
+
+### Fixed Strings and Case Matching
+
+`-F` / `--fixed-strings` searches the full path for literal text. It works with `--regex-match` to require a full-path match. Choose either fixed strings, `--glob`, or `--expr` for the search pattern.
+
+Matching is case-sensitive by default. `--ignore-case` makes matching case-insensitive. `--smart-case` examines each pattern individually, including the exclude pattern and each `--expr` predicate. A pattern containing an ASCII uppercase letter is case-sensitive. If both case options are supplied, the last one wins.
+
+```bash
+# Find paths containing [draft], including [DRAFT]
+shell-cmd --files -F --smart-case . '[draft]'
+
+# Pass a literal pattern starting with a dash
+shell-cmd --files -F -- . '-draft'
 ```
 
 ---
@@ -395,11 +430,11 @@ The program recursively walks the specified directory using `std::filesystem`. F
 
 1. Hidden files (names starting with `.`) are skipped unless `-a` is set.
 2. The **exclude pattern** (`-x`) is tested against the entry's filename. If it matches, the entry (and its subtree, if a directory) is skipped.
-3. The **search regex** is tested against the entry's full path.
+3. The search pattern or expression is tested against the entry's full path, if supplied.
 4. All active **metadata filters** (size, mtime, permissions, owner, group, type) are applied.
-5. If everything passes, placeholders in the command template are substituted and the command is executed via `fork`/`exec` through the configured shell.
+5. If everything passes, `--files` prints the path. Command mode substitutes the placeholders and executes the command through the configured shell.
 
-When using `--glob`, the search pattern and/or exclude pattern (with `-i`) are converted to anchored regex (`^...$`) with proper escaping before matching begins. When using `--regex-match`, the search regex is wrapped in `^(?:...)$` for full-path matching.
+Glob patterns are converted to anchored regex before matching begins. With `--regex-match`, the search pattern must match the entire path and any exclude pattern must match the entire filename.
 
 When using `-l` / `--list-all`, `shell-cmd` does not run a command per file; it collects all matched paths, joins them with spaces, and runs the command exactly once with `%0` replaced by the full list string.
 
@@ -420,7 +455,7 @@ When using `-l` / `--list-all`, `shell-cmd` does not run a command per file; it 
 | **Confirm mode** | Built-in `-c` flag | Requires `-ok` (not universally supported) |
 | **Stop on error** | Built-in `-e` flag | No native support |
 | **Summary stats** | Automatic (matched/run/failed counts) | No native support |
-| **Portability** | Requires C++20 build | POSIX-standard, available everywhere |
+| **Portability** | Requires a C++23 build | POSIX-standard, available everywhere |
 
 Side-by-side example — copy all `.txt` files to a backup directory, preserving filenames:
 

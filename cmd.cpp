@@ -20,11 +20,15 @@
 #include <format>
 #include <grp.h>
 #include <iostream>
+#include <memory>
+#include <optional>
+#include <print>
 #include <pwd.h>
 #include <regex>
 #include <signal.h>
 #include <span>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -51,9 +55,9 @@ static bool use_color(int fd) {
  */
 static void print_error(const std::string &msg) {
     if (use_color(2))
-        std::cerr << std::format("\x1b[1;31mError:\x1b[0m {}\n", msg);
+        std::println(std::cerr, "\x1b[1;31mError:\x1b[0m {}", msg);
     else
-        std::cerr << std::format("Error: {}\n", msg);
+        std::println(std::cerr, "Error: {}", msg);
 }
 
 /// @brief Comparison operator for size and time filters.
@@ -82,6 +86,12 @@ enum class RegExMode {
     REGEX_MATCH
 };
 
+enum class CaseMode {
+    SENSITIVE,
+    INSENSITIVE,
+    SMART
+};
+
 /// @brief Aggregates all runtime options parsed from the command line.
 struct Options {
     bool dry_run = false;                     ///< Print commands without executing.
@@ -105,6 +115,10 @@ struct Options {
     bool glob = false;                        ///< If true, treat search pattern as a glob instead of regex.
     bool glob_exclude = false;                ///< If true (via -i/--glob-exclude), treat exclude pattern as a glob instead of regex.
     std::string expr_str;                     ///< Expression filter string from --expr.
+    CaseMode case_mode = CaseMode::SENSITIVE;
+    bool fixed_strings = false;               ///< Treat the positional pattern as literal text.
+    bool print_files = false;                 ///< Print paths without invoking a shell.
+    bool null_separator = false;              ///< Terminate printed paths with a NUL byte.
 };
 
 static Options opts; ///< Global runtime options.
@@ -137,23 +151,21 @@ bool proc_cmd(const std::string &cmd, std::span<const std::string> text, std::st
 void wait_for_slot();
 void wait_all();
 std::string replace_string(std::string orig, const std::string &with, const std::string &rep);
-void fill_list(const fs::path &path, const std::string &cmd, const std::string &regex_str, std::vector<std::string> &args, std::vector<std::string> &files, int depth);
 std::string join(std::vector<std::string> &v);
-void add_directory(const fs::path &path, const std::string &cmd, const std::string &regex_str, std::vector<std::string> &args, int depth);
 int System(const std::string &command);
 
 /**
  * @brief Convert a glob pattern to an equivalent regex string.
  * @details Escapes regex-special characters and translates glob wildcards:
- *          '*' becomes '.*', '?' becomes '.', character class brackets '[...]'
- *          are passed through with '!' or '^' mapped to '^' for negation,
+ *          '*' and '?' use a character class that also matches newlines.
+ *          Bracket classes are passed through with '!' or '^' mapped to '^',
  *          and all other special characters are escaped with a backslash.
  *          The result is anchored with '^' and '$'.
  *
  *          Used by @c --glob to convert the search pattern to regex, and by
  *          @c --glob-exclude (@c -i) to convert the exclude pattern to regex.
  * @param glob The glob pattern string, e.g. "*.cpp", "test?", "[!a-z]*".
- * @return The equivalent anchored regex string, e.g. "^.*\.cpp$".
+ * @return The equivalent anchored regex string.
  */
 std::string glob_to_regex(const std::string &glob) {
     std::string result;
@@ -178,10 +190,10 @@ std::string glob_to_regex(const std::string &glob) {
 
         switch (c) {
         case '*':
-            result += ".*";
+            result += R"([\s\S]*)";
             break;
         case '?':
-            result += '.';
+            result += R"([\s\S])";
             break;
         case '[':
             in_class = true;
@@ -215,6 +227,32 @@ std::string glob_to_regex(const std::string &glob) {
 
     result += '$';
     return result;
+}
+
+static std::string literal_to_regex(std::string_view pattern) {
+    constexpr std::string_view special = R"(\.^$|()[]{}*+?)";
+    std::string result;
+    for (char c : pattern) {
+        if (special.contains(c))
+            result += '\\';
+        result += c;
+    }
+    return result;
+}
+
+static std::regex_constants::syntax_option_type regex_flags(std::string_view pattern) {
+    auto flags = std::regex::ECMAScript;
+    if (opts.case_mode == CaseMode::INSENSITIVE ||
+        (opts.case_mode == CaseMode::SMART &&
+         pattern.find_first_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") == std::string_view::npos))
+        flags |= std::regex::icase;
+    return flags;
+}
+
+static bool regex_matches(const std::string &text, const std::regex &pattern) {
+    if (opts.mode == RegExMode::REGEX_MATCH)
+        return std::regex_match(text, pattern);
+    return std::regex_search(text, pattern);
 }
 
 // --- Expression filter (--expr) ------------------------------------------------
@@ -375,7 +413,7 @@ class ExprParser {
         node->type = ft;
         node->compiled = std::regex(
             ft == ExprType::GLOB ? glob_to_regex(pattern) : pattern,
-            std::regex::ECMAScript);
+            regex_flags(pattern));
         return node;
     }
     std::unique_ptr<ExprNode> parse_not() {
@@ -428,17 +466,17 @@ class ExprParser {
     }
 };
 
-static std::unique_ptr<ExprNode> expr_root; ///< Parsed expression tree (set when --expr is used).
+struct PathMatcher {
+    std::optional<std::regex> include;
+    std::optional<std::regex> exclude;
+    std::unique_ptr<ExprNode> expression;
 
-/// @brief Check whether a path matches the active search pattern or expression.
-static bool entry_matches_path(const std::string &fullpath, const std::string &regex_str) {
-    if (expr_root)
-        return expr_root->evaluate(fullpath);
-    std::regex ex(regex_str, std::regex::ECMAScript);
-    if (opts.mode == RegExMode::REGEX_SEARCH)
-        return std::regex_search(fullpath, ex);
-    return std::regex_match(fullpath, ex);
-}
+    bool matches(const std::string &path) const {
+        if (expression)
+            return expression->evaluate(path);
+        return !include || regex_matches(path, *include);
+    }
+};
 
 /**
  * @brief Parse a size filter string into a SizeFilter.
@@ -622,147 +660,41 @@ std::string replace_string(std::string orig, const std::string &with, const std:
     return orig;
 }
 
-/**
- * @brief Recursively collect all file paths matching a regex and metadata filters.
- * @details Used by the @c -l / @c --list-all mode. Walks the directory tree in the
- *          same way as add_directory(), but instead of executing a command for each
- *          match it appends the full path to @p files. After the traversal the caller
- *          joins the collected paths and passes them to proc_cmd() as the @c file_string
- *          argument so that @c %%0 expands to the entire list.
- * @param path      The directory to scan.
- * @param cmd       The command template (unused during collection; kept for signature symmetry).
- * @param regex_str ECMAScript regex matched against each entry's full path.
- * @param args      Mutable argument vector forwarded from main().
- * @param files     [out] Vector that accumulates the full paths of all matched entries.
- * @param depth     Current recursion depth (0 at the root call).
- */
-void fill_list(const fs::path &path, const std::string &cmd, const std::string &regex_str, std::vector<std::string> &args, std::vector<std::string> &files, int depth) {
-    if (opts.max_depth >= 0 && depth > opts.max_depth)
-        return;
+/// Walk the tree depth-first and visit each entry that passes all filters.
+template <typename Visitor>
+static bool walk_matches(const fs::path &path, const PathMatcher &matcher, const Visitor &visit, int depth = 0) {
     if (stop_requested || interrupted)
-        return;
+        return false;
+    if (opts.max_depth >= 0 && depth > opts.max_depth)
+        return true;
 
-    std::error_code ec;
-    auto dir = fs::directory_iterator(path, fs::directory_options::skip_permission_denied, ec);
-    if (ec) {
-        print_error(std::format("could not open directory: {}", path.string()));
-        exit(EXIT_FAILURE);
-    }
-
+    auto dir = fs::directory_iterator(path, fs::directory_options::skip_permission_denied);
     for (const auto &entry : dir) {
         if (stop_requested || interrupted)
-            return;
+            return false;
         auto filename = entry.path().filename().string();
         if (!opts.hidden && filename.starts_with('.'))
             continue;
-
-        // Exclude pattern check
-        if (!opts.exclude_pattern.empty()) {
-            std::regex excl(opts.exclude_pattern, std::regex::ECMAScript);
-            if (opts.mode == RegExMode::REGEX_SEARCH) {
-                if (std::regex_search(filename, excl))
-                    continue;
-            } else if (opts.mode == RegExMode::REGEX_MATCH) {
-                if (std::regex_match(filename, excl))
-                    continue;
-            }
-        }
-
-        if (entry.is_directory(ec)) {
-            if (opts.type_filter == 'd') {
-                auto fullpath = entry.path().string();
-                if (entry_matches_path(fullpath, regex_str) && matches_filters(entry)) {
-                    stats.files_matched++;
-		    files.push_back(fullpath);
-                    return;
-                }
-            }
-            fill_list(entry.path(), cmd, regex_str, args, files, depth + 1);
-        } else if (entry.is_symlink(ec) && opts.type_filter == 'l') {
-            auto fullpath = entry.path().string();
-            if (entry_matches_path(fullpath, regex_str) && matches_filters(entry)) {
-                stats.files_matched++;
-                files.push_back(fullpath);
-            }
-        } else if (entry.is_regular_file(ec) || (entry.is_symlink(ec) && opts.type_filter == 0)) {
-            auto fullpath = entry.path().string();
-            if (entry_matches_path(fullpath, regex_str) && matches_filters(entry)) {
-                stats.files_matched++;
-                files.push_back(fullpath);
-            }
-        }
-    }
-}
-
-/**
- * @brief Recursively walk a directory, match entries against a regex and filters, and run commands.
- * @param path       The directory to scan.
- * @param cmd        The command template containing placeholders.
- * @param regex_str  ECMAScript regex matched against each entry's full path.
- * @param args       Mutable argument vector; args[0] is overwritten with the matched path.
- * @param depth      Current recursion depth (0 at the root call).
- */
-void add_directory(const fs::path &path, const std::string &cmd, const std::string &regex_str, std::vector<std::string> &args, int depth) {
-    if (opts.max_depth >= 0 && depth > opts.max_depth)
-        return;
-    if (stop_requested || interrupted)
-        return;
-
-    std::error_code ec;
-    auto dir = fs::directory_iterator(path, fs::directory_options::skip_permission_denied, ec);
-    if (ec) {
-        print_error(std::format("could not open directory: {}", path.string()));
-        exit(EXIT_FAILURE);
-    }
-
-    for (const auto &entry : dir) {
-        if (stop_requested || interrupted)
-            return;
-        auto filename = entry.path().filename().string();
-        if (!opts.hidden && filename.starts_with('.'))
+        if (matcher.exclude && regex_matches(filename, *matcher.exclude))
             continue;
 
-        // Exclude pattern check
-        if (!opts.exclude_pattern.empty()) {
-            std::regex excl(opts.exclude_pattern, std::regex::ECMAScript);
-            if (opts.mode == RegExMode::REGEX_SEARCH) {
-                if (std::regex_search(filename, excl))
-                    continue;
-            } else if (opts.mode == RegExMode::REGEX_MATCH) {
-                if (std::regex_match(filename, excl))
-                    continue;
+        std::error_code ec;
+        bool is_directory = entry.is_directory(ec);
+        bool candidate = is_directory ? opts.type_filter == 'd'
+                                      : entry.is_regular_file(ec) || entry.is_symlink(ec);
+        if (candidate) {
+            auto fullpath = entry.path().string();
+            if (matcher.matches(fullpath) && matches_filters(entry)) {
+                stats.files_matched++;
+                if (!visit(fullpath))
+                    return false;
             }
         }
 
-        if (entry.is_directory(ec)) {
-            if (opts.type_filter == 'd') {
-                auto fullpath = entry.path().string();
-                if (entry_matches_path(fullpath, regex_str) && matches_filters(entry)) {
-                    stats.files_matched++;
-                    args[0] = fullpath;
-                    if (!proc_cmd(cmd, args))
-                        return;
-                }
-            }
-            add_directory(entry.path(), cmd, regex_str, args, depth + 1);
-        } else if (entry.is_symlink(ec) && opts.type_filter == 'l') {
-            auto fullpath = entry.path().string();
-            if (entry_matches_path(fullpath, regex_str) && matches_filters(entry)) {
-                stats.files_matched++;
-                args[0] = fullpath;
-                if (!proc_cmd(cmd, args))
-                    return;
-            }
-        } else if (entry.is_regular_file(ec) || (entry.is_symlink(ec) && opts.type_filter == 0)) {
-            auto fullpath = entry.path().string();
-            if (entry_matches_path(fullpath, regex_str) && matches_filters(entry)) {
-                stats.files_matched++;
-                args[0] = fullpath;
-                if (!proc_cmd(cmd, args))
-                    return;
-            }
-        }
+        if (is_directory && !walk_matches(entry.path(), matcher, visit, depth + 1))
+            return false;
     }
+    return true;
 }
 
 /**
@@ -999,8 +931,9 @@ void print_help(const char *prog) {
     std::string g = co ? "\x1b[32m" : "";
     std::string r = co ? "\x1b[0m" : "";
     std::cout
-        << b << "usage:" << r << " " << bw << prog << r << " [options] path \"command %1 [%2 %3..]\" regex [extra_args..]\n\n"
-        << bw << "Recursively find files matching regex and run command for each." << r << "\n\n"
+        << b << "usage:" << r << " " << bw << prog << r << " [options] path \"command %1 [%2 %3..]\" pattern [extra_args..]\n"
+        << "       " << bw << prog << r << " --files [options] path [pattern]\n\n"
+        << bw << "Recursively find matching paths and list them or run a command for each." << r << "\n\n"
         << by << "placeholders:" << r << "\n"
         << "  " << g << "%0" << r << "          filename only (no path, per-match mode)\n"
         << "  " << g << "%1" << r << "          full path to matched file\n"
@@ -1011,6 +944,14 @@ void print_help(const char *prog) {
         << by << "options:" << r << "\n"
         << "  " << g << "-z, --regex-match" << r << "   Use regex_match instead of search\n"
         << "  " << g << "-b, --glob" << r << "          Treat pattern as a glob (*, ?) instead of regex\n"
+        << "  " << g << "-F, --fixed-strings" << r << " Treat the positional pattern as literal text\n"
+        << "  " << g << "--ignore-case" << r << "      Ignore case in all path patterns\n"
+        << "  " << g << "--smart-case" << r << "       Ignore case in each pattern with no ASCII uppercase letters\n"
+        << "                     The last case option wins if both are supplied\n"
+        << "  " << g << "--files" << r << "            Print matching paths without running a command\n"
+        << "                     Omit the pattern to list all paths that pass the filters\n"
+        << "                     An empty result is successful. Incompatible with --list-all\n"
+        << "  " << g << "-0, --null" << r << "          With --files, terminate each path with NUL instead of newline\n"
         << "  " << g << "-n, --dry-run" << r << "       dry-run, print commands without executing\n"
         << "  " << g << "-v, --verbose" << r << "       verbose, print each command before running\n"
         << "  " << g << "-a, --all" << r << "           include hidden files/directories\n"
@@ -1027,12 +968,15 @@ void print_help(const char *prog) {
         << "  " << g << "-x, --exclude REGEX" << r << " exclude files/directories matching REGEX\n"
         << "  " << g << "-i, --glob-exclude" << r << "  treat exclude pattern as a glob instead of regex\n"
         << "  " << g << "-f, --expr EXPR" << r << "     filter expression: glob(), regex(), regex_match(),\n"
-        << "                      combined with and/or/not and parentheses\n"
+        << "                      combined with and/or/not and parentheses. Replaces pattern\n"
         << "  " << g << "-e, --stop-on-error" << r << " stop on first command failure\n"
         << "  " << g << "-c, --confirm" << r << "       prompt for confirmation before each command\n"
         << "  " << g << "-j, --jobs N" << r << "        run N commands in parallel (default: 1)\n"
         << "  " << g << "-w, --shell SHELL" << r << "   shell to use for execution (default: /bin/bash)\n"
-        << "  " << g << "-h, --help" << r << "          show this help\n";
+        << "  " << g << "-h, --help" << r << "          show this help\n"
+        << "  " << g << "--" << r << "                 treat all remaining arguments as positional\n\n"
+        << "example: " << prog << " --files --smart-case . '\\.cpp$'\n"
+        << "         " << prog << " --files -0 --glob . '*.cpp' | xargs -0 -r wc -l --\n";
 }
 
 /**
@@ -1052,7 +996,21 @@ int main(int argc, char **argv) {
     sigemptyset(&sa_int.sa_mask);
     sigaction(SIGINT, &sa_int, nullptr);
 
-    Argz<std::string> argz(argc, argv);
+    // Everything after -- is positional, including paths and patterns starting with '-'.
+    int options_end = 1;
+    while (options_end < argc && std::string_view(argv[options_end]) != "--")
+        ++options_end;
+
+    enum LongOption {
+        EXPR = 256,
+        FIXED_STRINGS,
+        IGNORE_CASE,
+        SMART_CASE,
+        FILES,
+        NULL_SEPARATOR
+    };
+
+    Argz<std::string> argz(options_end, argv);
     argz.addOptionSingle('n', "dry-run mode")
         .addOptionDouble('N', "dry-run", "dry-run mode")
         .addOptionSingle('v', "verbose output")
@@ -1093,7 +1051,14 @@ int main(int argc, char **argv) {
         .addOptionSingle('i', "glob exclude mode")
         .addOptionDouble('I', "glob-exclude", "glob exclude mode")
         .addOptionSingleValue('f', "filter expression")
-        .addOptionDoubleValue('F', "expr", "filter expression")
+        .addOptionDoubleValue(EXPR, "expr", "filter expression")
+        .addOptionSingle('F', "literal pattern")
+        .addOptionDouble(FIXED_STRINGS, "fixed-strings", "literal pattern")
+        .addOptionDouble(IGNORE_CASE, "ignore-case", "case-insensitive patterns")
+        .addOptionDouble(SMART_CASE, "smart-case", "case sensitivity based on each pattern")
+        .addOptionDouble(FILES, "files", "print matching paths")
+        .addOptionSingle('0', "NUL-terminate paths")
+        .addOptionDouble(NULL_SEPARATOR, "null", "NUL-terminate paths")
         .addOptionDouble('H', "help", "show help");
 
     std::vector<std::string> positional;
@@ -1194,8 +1159,25 @@ int main(int argc, char **argv) {
                 opts.glob_exclude = true;
                 break;
             case 'f':
-            case 'F':
+            case EXPR:
                 opts.expr_str = arg.arg_value;
+                break;
+            case 'F':
+            case FIXED_STRINGS:
+                opts.fixed_strings = true;
+                break;
+            case IGNORE_CASE:
+                opts.case_mode = CaseMode::INSENSITIVE;
+                break;
+            case SMART_CASE:
+                opts.case_mode = CaseMode::SMART;
+                break;
+            case FILES:
+                opts.print_files = true;
+                break;
+            case '0':
+            case NULL_SEPARATOR:
+                opts.null_separator = true;
                 break;
             case '-':
                 positional.push_back(arg.arg_value);
@@ -1207,8 +1189,27 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
-    size_t min_pos = opts.expr_str.empty() ? 3 : 2;
-    if (positional.size() < min_pos) {
+    if (options_end < argc)
+        positional.insert(positional.end(), argv + options_end + 1, argv + argc);
+
+    if (opts.null_separator && !opts.print_files) {
+        print_error("--null requires --files.");
+        return EXIT_FAILURE;
+    }
+    if (opts.fixed_strings && (opts.glob || !opts.expr_str.empty())) {
+        print_error("--fixed-strings cannot be combined with --glob or --expr.");
+        return EXIT_FAILURE;
+    }
+    if (opts.print_files) {
+        if (opts.collect_all) {
+            print_error("--files cannot be combined with --list-all.");
+            return EXIT_FAILURE;
+        }
+        if (positional.empty() || positional.size() > (opts.expr_str.empty() ? 2u : 1u)) {
+            print_error("--files requires a path and accepts one optional pattern or --expr.");
+            return EXIT_FAILURE;
+        }
+    } else if (positional.size() < (opts.expr_str.empty() ? 3u : 2u)) {
         print_error(opts.expr_str.empty()
                         ? "at least three positional arguments required (or use --expr)."
                         : "at least two positional arguments required with --expr.");
@@ -1218,22 +1219,47 @@ int main(int argc, char **argv) {
 
     try {
         const auto &path = positional[0];
-        const auto &input = positional[1];
-        std::string regex_str;
+        const size_t pattern_index = opts.print_files ? 1 : 2;
+        PathMatcher matcher;
         if (!opts.expr_str.empty()) {
-            expr_root = ExprParser(opts.expr_str).parse();
-        } else {
-            regex_str = opts.glob ? glob_to_regex(positional[2]) : positional[2];
+            matcher.expression = ExprParser(opts.expr_str).parse();
+        } else if (positional.size() > pattern_index) {
+            const auto &pattern = positional[pattern_index];
+            std::string regex = pattern;
+            if (opts.glob)
+                regex = glob_to_regex(pattern);
+            else if (opts.fixed_strings)
+                regex = literal_to_regex(pattern);
+            matcher.include.emplace(regex, regex_flags(pattern));
         }
-        if (opts.glob_exclude && !opts.exclude_pattern.empty())
-            opts.exclude_pattern = glob_to_regex(opts.exclude_pattern);
+        if (!opts.exclude_pattern.empty()) {
+            const auto &pattern = opts.exclude_pattern;
+            matcher.exclude.emplace(opts.glob_exclude ? glob_to_regex(pattern) : pattern,
+                                    regex_flags(pattern));
+        }
+
+        if (opts.print_files) {
+            walk_matches(path, matcher, [](const std::string &fullpath) {
+                std::cout << fullpath << (opts.null_separator ? '\0' : '\n');
+                return std::cout.good();
+            });
+            if (interrupted)
+                return 130;
+            if (!std::cout.flush()) {
+                print_error("could not write matching paths.");
+                return EXIT_FAILURE;
+            }
+            return EXIT_SUCCESS;
+        }
+
+        const auto &input = positional[1];
         size_t index = (opts.collect_all) ? 1 : 2;
         std::vector<std::string> args;
         if (!opts.collect_all)
             args.push_back("filename");
         size_t extra_start = opts.expr_str.empty() ? 3 : 2;
         for (size_t i = extra_start; i < positional.size(); ++i) {
-            if (input.find(std::format("%{}", index)) == std::string::npos) {
+            if (!input.contains(std::format("%{}", index))) {
                 print_error(std::format("command has no placeholder %{} for extra argument \"{}\"", index, positional[i]));
                 return EXIT_FAILURE;
             }
@@ -1242,7 +1268,12 @@ int main(int argc, char **argv) {
         }
         if (opts.collect_all) {
             std::vector<std::string> files;
-            fill_list(path, input, regex_str, args, files, 0);
+            walk_matches(path, matcher, [&files](const std::string &fullpath) {
+                files.push_back(fullpath);
+                return true;
+            });
+            if (interrupted)
+                return 130;
             std::string all_files = join(files);
             if (proc_cmd(input, args, all_files)) {
                 if (opts.verbose) {
@@ -1256,7 +1287,10 @@ int main(int argc, char **argv) {
             return EXIT_SUCCESS;
         }
 
-        add_directory(path, input, regex_str, args, 0);
+        walk_matches(path, matcher, [&input, &args](const std::string &fullpath) {
+            args[0] = fullpath;
+            return proc_cmd(input, args);
+        });
         if (opts.jobs > 1)
             wait_all();
 
@@ -1294,7 +1328,7 @@ int main(int argc, char **argv) {
             }
         }
     } catch (const std::exception &e) {
-        std::cerr << "Exception: " << e.what() << "\n";
+        print_error(e.what());
         return EXIT_FAILURE;
     }
 

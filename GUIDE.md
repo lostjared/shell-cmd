@@ -2,7 +2,7 @@
 
 ## What Is shell-cmd?
 
-`shell-cmd` is a command-line utility written in C++20 that **recursively walks a directory tree**, finds files matching a **regex pattern**, and **executes a shell command for each match**. Think of it as a more ergonomic alternative to chaining `find` with `-exec` — you write a command template with numbered placeholders (`%0`, `%1`, `%2`, …) and `shell-cmd` fills them in and runs the command for every matched file.
+`shell-cmd` is a command-line utility written in C++23 that **recursively walks a directory tree**, finds files matching a **regex pattern**, and **executes a shell command for each match**. Think of it as a more ergonomic alternative to chaining `find` with `-exec` — you write a command template with numbered placeholders (`%0`, `%1`, `%2`, …) and `shell-cmd` fills them in and runs the command for every matched file.
 
 ---
 
@@ -37,16 +37,14 @@ If fewer than three positional arguments are given (and `--expr` is not set), th
 
 ### Directory Traversal
 
-The function `add_directory()` walks the directory tree using `std::filesystem::directory_iterator`. Key behaviors:
+The function `walk_matches()` walks the directory tree using `std::filesystem::directory_iterator`. Key behaviors:
 
 - **Hidden files/directories** (names starting with `.`) are **skipped by default**. Pass `-a` to include them.
 - **Depth limiting** — if `-d N` is specified, recursion stops after `N` levels (0 means only the given directory, no subdirectories).
-- **Permission errors** are handled gracefully; directories that can't be opened produce an error message and exit.
-- **Symlinks** are not explicitly followed — standard `directory_iterator` behavior applies.
+- **Permission errors** are skipped. Other errors opening a directory produce a diagnostic.
+- **Directory symlinks** are followed when their targets resolve to directories.
 
-For every regular file whose full path matches the regex (or satisfies the `--expr` expression), the program calls `proc_cmd()`.
-
-In **list-all mode** (`-l` / `--list-all`), a separate function `fill_list()` walks the tree and collects all matching paths into a vector. After the walk completes, the paths are joined with spaces and `proc_cmd()` is called once with `%0` expanded to the full list.
+In the default mode, the program calls `proc_cmd()` for each match. In `--files` mode, it prints the matched path. In **list-all mode** (`-l` / `--list-all`), it collects every matched path and calls `proc_cmd()` once with `%0` expanded to the full list.
 
 ### Placeholder Substitution
 
@@ -81,7 +79,7 @@ When **parallel mode** (`-j N`) is active, `proc_cmd()` forks child processes di
 
 ### Prerequisites
 
-- A C++20-capable compiler (GCC 13+ or Clang 16+)
+- A C++23 compiler and standard library with formatted output and filesystem clock conversion support
 - CMake 3.10+ (for the CMake build)
 
 ### CMake Build (recommended)
@@ -600,7 +598,7 @@ If you're familiar with `find . -exec`, here's how `shell-cmd` compares:
 | **Confirm mode** | Built-in `-c` / `--confirm` | Requires `-ok` (not universally supported) |
 | **Stop on error** | Built-in `-e` / `--stop-on-error` | No native support |
 | **Summary statistics** | Automatic (matched/run/failed counts) | No native support |
-| **Portability** | Requires C++20 build | POSIX-standard, available everywhere |
+| **Portability** | Requires a C++23 build | POSIX-standard, available everywhere |
 
 ### Side-by-Side Examples
 
@@ -637,7 +635,7 @@ DEST=/mnt/backup/music find ~/Music -regex '.*\.mp3$' -exec sh -c 'cp "$1" "$DES
 ### When to Use Which
 
 - **Use `shell-cmd`** when your command needs the filename separated from the path, when you want to inject extra arguments, or when you want built-in dry-run/verbose, parallel execution, confirm mode, exclude patterns, stop-on-error, composable expression filters (`--expr`), and summary statistics.
-- **Use `find`** when you're on a system where you can't compile C++20 code.
+- **Use `find`** when you're on a system where you can't compile C++23 code.
 
 ---
 

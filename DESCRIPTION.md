@@ -35,7 +35,7 @@ That makes common tasks much easier to read and reuse.
 
 ## Build
 
-Requires a C++20 compiler. The repository README currently documents GCC 13+ or Clang 16+ as the expected baseline.
+Requires a C++23 compiler and standard library with formatted output and filesystem clock conversion support.
 
 ### Build with CMake
 
