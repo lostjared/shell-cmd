@@ -12,9 +12,9 @@ OUTPUT_DIRECTORY       = docs
 #---------------------------------------------------------------------------
 # Input
 #---------------------------------------------------------------------------
-INPUT                  = cmd.cpp argx.hpp README.md
+INPUT                  = cmd.cpp argx.hpp README.md GUIDE.md EXAMPLES.md DESCRIPTION.md
 USE_MDFILE_AS_MAINPAGE = README.md
-FILE_PATTERNS          = *.cpp *.hpp *.h
+FILE_PATTERNS          = *.cpp *.hpp *.h *.md
 RECURSIVE              = NO
 
 #---------------------------------------------------------------------------
