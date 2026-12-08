@@ -23,16 +23,30 @@ sudo make install
 ```
 shell-cmd [options] [--exec-cmd] [directory] "command %1 [%2 %3..]" pattern [extra_args..]
 shell-cmd --files [options] [directory] [pattern]
+shell-cmd --exec-argv [options] -- [directory] program pattern [args...]
 ```
 
 Pass option values separately (`-d 1`, `--depth 1`) or attach them (`-d1`, `--depth=1`). Short flags can be grouped, as in `shell-cmd --files -a0 .`. Use an attached value for a pattern starting with a dash when passing it to an option such as `--exclude=-draft`.
 
-Omit the directory to read paths from piped or redirected stdin, one per line. Each directory is searched recursively and each file is checked directly. An existing directory in the first positional argument takes precedence over stdin, including `.`. If a pattern also names an existing directory, pass it through `--expr` to search stdin paths. When stdin supplies paths, `--confirm` reads replies from the controlling terminal.
+Omit the directory to read paths from piped or redirected stdin, one per line. Each directory is searched recursively and each file is checked directly. An existing directory in the first positional argument takes precedence during automatic detection. Use `--stdin` to select newline-delimited stdin explicitly, or `--stdin0` for NUL-delimited paths. Omit the directory with either flag. When stdin supplies paths, `--confirm` reads replies from the controlling terminal.
 
 ```bash
 echo "." | shell-cmd --files --smart-case '\.cpp$'
 printf '%s\n' ./cmd.cpp ./argx.hpp | shell-cmd 'wc -l -- %1' '\.(cpp|hpp)$'
+shell-cmd --files -0 . | shell-cmd --files --stdin0 --sort -0 '\.cpp$'
 ```
+
+### Running a program with separate arguments
+
+With `--exec-argv`, give the executable name, the search pattern, and then the arguments to pass to the executable. Use `--` after the shell-cmd options so executable arguments such as `-l` are passed through. Use `--expr` to replace the positional pattern.
+
+```bash
+shell-cmd --exec-argv --sort -- . wc '\.cpp$' -l -- '%1'
+find . -type f -name '*.cpp' -print0 |
+    shell-cmd --stdin0 --exec-argv --list-all -- wc '\.cpp$' -l -- '%0'
+```
+
+Each argument supports `%0`, `%1`, `%b`, and `%e` substitution. Write `%%` for a literal percent sign before a placeholder character. With `--list-all`, a standalone `%0` expands to one argument per matched path. Each path stays a single argument even if it contains spaces, quotes, or newlines.
 
 ### Placeholders
 
@@ -56,6 +70,10 @@ printf '%s\n' ./cmd.cpp ./argx.hpp | shell-cmd 'wc -l -- %1' '\.(cpp|hpp)$'
 | | `--files` | Print matching paths without executing a command |
 | | `--contains REGEX` | Keep files with at least one line matching the content regex |
 | | `--exec-cmd` | Explicitly select command mode, which is also the default |
+| | `--exec-argv` | Execute a program with separate arguments without a shell |
+| | `--stdin` | Read newline-delimited paths from stdin |
+| | `--stdin0` | Read NUL-delimited paths from stdin |
+| | `--sort` | Sort matches by path and line number. With parallel jobs, commands start in sorted order and can finish in any order |
 | | `--line-number` | With `--contains`, print each matching line as `path:line:text`. Implies `--files` |
 | `-0` | `--null` | Terminate each output record with a NUL byte in `--files` mode |
 | `-i` | `--glob-exclude` | Treat the exclude pattern (`-x`) as a glob instead of regex |

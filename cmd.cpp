@@ -14,6 +14,7 @@
  */
 
 #include "argx.hpp"
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
@@ -29,17 +30,21 @@
 #include <pwd.h>
 #include <regex>
 #include <signal.h>
+#include <spawn.h>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <tuple>
 #include <unistd.h>
 #include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
+
+extern char **environ;
 
 /**
  * @brief Check whether to use color output on the given file descriptor.
@@ -126,6 +131,7 @@ struct Options {
     bool null_separator = false;              ///< Terminate printed paths with a NUL byte.
     std::optional<std::string> content_pattern; ///< Regex matched against each line of a file.
     bool line_number = false;                 ///< List a record for each matching line.
+    bool sort_matches = false;                ///< Sort results by path and line number.
 };
 
 static Options opts; ///< Global runtime options.
@@ -159,7 +165,6 @@ void wait_for_slot();
 void wait_all();
 std::string replace_string(std::string orig, const std::string &with, const std::string &rep);
 std::string join(std::vector<std::string> &v);
-int System(const std::string &command);
 
 /**
  * @brief Convert a glob pattern to an equivalent regex string.
@@ -842,6 +847,18 @@ static bool print_match(const std::string &path, size_t line_number, std::string
     return std::cout.good();
 }
 
+static int wait_for_child(pid_t pid) {
+    int status;
+    while (waitpid(pid, &status, 0) == -1) {
+        if (errno != EINTR)
+            return -1;
+    }
+    if ((WIFSIGNALED(status) && WTERMSIG(status) == SIGINT) ||
+        (WIFEXITED(status) && WEXITSTATUS(status) == 130))
+        interrupted = 1;
+    return status;
+}
+
 /**
  * @brief Execute a shell command using fork/exec with proper signal handling.
  * @details Blocks SIGCHLD and ignores SIGINT/SIGQUIT in the parent process
@@ -890,23 +907,13 @@ int System(const std::string &command) {
         _exit(127);
         break;
     default:
-        while (waitpid(id, &status, 0) == -1) {
-            if (errno != EINTR) {
-                status = -1;
-                break;
-            }
-        }
+        status = wait_for_child(id);
         break;
     }
     serrno = errno;
     sigprocmask(SIG_SETMASK, &omask, NULL);
     sigaction(SIGINT, &sa_origint, NULL);
     sigaction(SIGQUIT, &sa_oquit, NULL);
-    // If the child was killed by SIGINT (or the shell caught it and exited 130),
-    // flag the parent to exit cleanly
-    if ((WIFSIGNALED(status) && WTERMSIG(status) == SIGINT) ||
-        (WIFEXITED(status) && WEXITSTATUS(status) == 130))
-        interrupted = 1;
     errno = serrno;
     return status;
 }
@@ -964,6 +971,9 @@ std::string join(std::vector<std::string> &v) {
     return temp;
 }
 
+static bool run_command(const std::string &display, std::istream &confirmation_input,
+                        std::span<std::string> argv = {});
+
 /**
  * @brief Substitute placeholders in a command template and execute the result.
  * @details
@@ -1010,11 +1020,17 @@ bool proc_cmd(const std::string &cmd, std::span<const std::string> text,
         }
     }
 
+    return run_command(r, confirmation_input);
+}
+
+/// Display, confirm, and run a shell command or an explicit argument vector.
+static bool run_command(const std::string &display, std::istream &confirmation_input,
+                        std::span<std::string> argv) {
     if (opts.confirm) {
         if (use_color(1))
-            std::cout << std::format("\x1b[1;33mExecute:\x1b[0m {} \x1b[1m[y/N]\x1b[0m ", r);
+            std::cout << std::format("\x1b[1;33mExecute:\x1b[0m {} \x1b[1m[y/N]\x1b[0m ", display);
         else
-            std::cout << std::format("Execute: {} ? [y/N] ", r);
+            std::cout << std::format("Execute: {} ? [y/N] ", display);
         std::string answer;
         std::cout.flush();
         std::getline(confirmation_input, answer);
@@ -1024,9 +1040,9 @@ bool proc_cmd(const std::string &cmd, std::span<const std::string> text,
 
     if (opts.verbose || opts.dry_run) {
         if (use_color(1))
-            std::cout << std::format("\x1b[36m{}\x1b[0m\n", r);
+            std::cout << std::format("\x1b[36m{}\x1b[0m\n", display);
         else
-            std::cout << r << "\n";
+            std::cout << display << "\n";
     }
 
     if (opts.dry_run) {
@@ -1034,13 +1050,36 @@ bool proc_cmd(const std::string &cmd, std::span<const std::string> text,
         return true;
     }
 
-    if (opts.jobs > 1) {
+    const bool parallel = opts.jobs > 1 && (!opts.collect_all || argv.empty());
+    if (parallel) {
         wait_for_slot();
         if (stop_requested)
             return false;
-        pid_t pid = fork();
+    }
+
+    int ret = -1;
+    if (!argv.empty()) {
+        std::vector<char *> arguments;
+        arguments.reserve(argv.size() + 1);
+        for (auto &argument : argv)
+            arguments.push_back(argument.data());
+        arguments.push_back(nullptr);
+
+        pid_t pid;
+        const int error = posix_spawnp(&pid, arguments.front(), nullptr, nullptr, arguments.data(), environ);
+        if (error != 0) {
+            print_error(std::format("could not execute {}: {}", argv.front(),
+                                    std::error_code(error, std::generic_category()).message()));
+        } else if (parallel) {
+            child_pids.push_back(pid);
+            return true;
+        } else {
+            ret = wait_for_child(pid);
+        }
+    } else if (parallel) {
+        const pid_t pid = fork();
         if (pid == 0) {
-            execl(opts.shell.c_str(), opts.shell_name.c_str(), "-c", r.c_str(), static_cast<char *>(nullptr));
+            execl(opts.shell.c_str(), opts.shell_name.c_str(), "-c", display.c_str(), static_cast<char *>(nullptr));
             _exit(127);
         } else if (pid > 0) {
             child_pids.push_back(pid);
@@ -1050,21 +1089,75 @@ bool proc_cmd(const std::string &cmd, std::span<const std::string> text,
             return !opts.stop_on_error;
         }
         return true;
+    } else {
+        ret = System(display);
     }
 
-    int ret = System(r);
     stats.commands_run++;
     if (interrupted)
         return false;
     if (ret != 0) {
         stats.commands_failed++;
         if (opts.stop_on_error) {
-            print_error(std::format("command failed (exit {}), stopping.", WEXITSTATUS(ret)));
+            if (ret >= 0 && WIFEXITED(ret))
+                print_error(std::format("command failed (exit {}), stopping.", WEXITSTATUS(ret)));
+            else
+                print_error("command failed, stopping.");
             stop_requested = true;
             return false;
         }
     }
     return true;
+}
+
+static bool proc_argv(const std::string &program, std::span<const std::string> arguments,
+                      std::string_view path, std::span<const std::string> files,
+                      std::istream &confirmation_input) {
+    const fs::path matched_path(path);
+    const std::string filename = matched_path.filename().string();
+    const std::string stem = matched_path.stem().string();
+    const std::string extension = matched_path.extension().string();
+    std::vector<std::string> argv{program};
+    for (const auto &argument : arguments) {
+        if (opts.collect_all && argument == "%0") {
+            argv.insert(argv.end(), files.begin(), files.end());
+            continue;
+        }
+        std::string expanded;
+        for (size_t i = 0; i < argument.size(); ++i) {
+            if (argument[i] == '%' && i + 1 < argument.size()) {
+                const char placeholder = argument[i + 1];
+                if (placeholder == '%') {
+                    expanded += '%';
+                    ++i;
+                    continue;
+                }
+                if (!opts.collect_all) {
+                    switch (placeholder) {
+                    case '0': expanded += filename; break;
+                    case '1': expanded += path; break;
+                    case 'b': expanded += stem; break;
+                    case 'e': expanded += extension; break;
+                    default:
+                        expanded += '%';
+                        continue;
+                    }
+                    ++i;
+                    continue;
+                }
+            }
+            expanded += argument[i];
+        }
+        argv.push_back(std::move(expanded));
+    }
+
+    std::string display;
+    if (opts.confirm || opts.verbose || opts.dry_run) {
+        display = std::format("{:?}", argv.front());
+        for (const auto &argument : std::span(argv).subspan(1))
+            display += std::format(" {:?}", argument);
+    }
+    return run_command(display, confirmation_input, argv);
 }
 
 /**
@@ -1080,7 +1173,8 @@ void print_help(const char *prog) {
     std::string r = co ? "\x1b[0m" : "";
     std::cout
         << b << "usage:" << r << " " << bw << prog << r << " [options] [--exec-cmd] [directory] \"command %1 [%2 %3..]\" pattern [extra_args..]\n"
-        << "       " << bw << prog << r << " --files [options] [directory] [pattern]\n\n"
+        << "       " << bw << prog << r << " --files [options] [directory] [pattern]\n"
+        << "       " << bw << prog << r << " --exec-argv [options] -- [directory] program pattern [args...]\n\n"
         << bw << "Recursively find matching paths and list them or run a command for each." << r << "\n\n"
         << "Omit the directory to read paths from stdin, one per line.\n"
         << "An existing directory in the directory position takes precedence.\n\n"
@@ -1104,6 +1198,12 @@ void print_help(const char *prog) {
         << "  " << g << "--contains REGEX" << r << "   Keep files with a line matching the content regex\n"
         << "  " << g << "--exec-cmd" << r << "         Explicitly select command mode (the default)\n"
         << "                     Incompatible with --files and --line-number\n"
+        << "  " << g << "--exec-argv" << r << "        Run a program with separate arguments and no shell\n"
+        << "                     Use %0, %1, %b, %e, and %% in arguments\n"
+        << "                     With --list-all, a standalone %0 expands to one argument per path\n"
+        << "  " << g << "--stdin" << r << "            Read newline-delimited paths from stdin and omit the directory\n"
+        << "  " << g << "--stdin0" << r << "           Read NUL-delimited paths from stdin and omit the directory\n"
+        << "  " << g << "--sort" << r << "             Sort matches by path, then line number\n"
         << "  " << g << "--line-number" << r << "      With --contains, print path:line:text (1-based)\n"
         << "                     Implies --files\n"
         << "  " << g << "-0, --null" << r << "          With --files, terminate each record with NUL instead of newline\n"
@@ -1161,8 +1261,12 @@ int main(int argc, char **argv) {
         SMART_CASE,
         FILES,
         EXEC_CMD,
+        EXEC_ARGV,
         CONTAINS,
-        LINE_NUMBER
+        LINE_NUMBER,
+        STDIN_PATHS,
+        STDIN0_PATHS,
+        SORT
     };
 
     arg::Argz parser(argc, argv);
@@ -1214,6 +1318,10 @@ int main(int argc, char **argv) {
         .addFlag(SMART_CASE, "smart-case", "case sensitivity based on each pattern")
         .addFlag(FILES, "files", "print matching paths")
         .addFlag(EXEC_CMD, "exec-cmd", "run a command on matching paths")
+        .addFlag(EXEC_ARGV, "exec-argv", "run a program without a shell")
+        .addFlag(STDIN_PATHS, "stdin", "read newline-delimited paths from stdin")
+        .addFlag(STDIN0_PATHS, "stdin0", "read NUL-delimited paths from stdin")
+        .addFlag(SORT, "sort", "sort matches by path and line number")
         .addFlagValue(CONTAINS, "contains", "content regex", accepts_empty_filter)
         .addFlag(LINE_NUMBER, "line-number", "print matching lines with line numbers")
         .addFlag('0', "NUL-terminate paths")
@@ -1221,6 +1329,9 @@ int main(int argc, char **argv) {
 
     std::vector<std::string> positional;
     bool exec_cmd = false;
+    bool exec_argv = false;
+    bool stdin_paths_requested = false;
+    bool stdin_null = false;
 
     try {
         arg::Argument option;
@@ -1317,6 +1428,18 @@ int main(int argc, char **argv) {
             case EXEC_CMD:
                 exec_cmd = true;
                 break;
+            case EXEC_ARGV:
+                exec_argv = true;
+                break;
+            case STDIN_PATHS:
+                stdin_paths_requested = true;
+                break;
+            case STDIN0_PATHS:
+                stdin_null = true;
+                break;
+            case SORT:
+                opts.sort_matches = true;
+                break;
             case CONTAINS:
                 opts.content_pattern = option.arg_value;
                 break;
@@ -1343,6 +1466,14 @@ int main(int argc, char **argv) {
         print_error("--exec-cmd cannot be combined with --files or --line-number.");
         return EXIT_FAILURE;
     }
+    if (exec_argv && (exec_cmd || opts.print_files || opts.line_number)) {
+        print_error("--exec-argv cannot be combined with --exec-cmd, --files, or --line-number.");
+        return EXIT_FAILURE;
+    }
+    if (stdin_paths_requested && stdin_null) {
+        print_error("--stdin and --stdin0 cannot be combined.");
+        return EXIT_FAILURE;
+    }
     if (opts.line_number) {
         if (!opts.content_pattern) {
             print_error("--line-number requires --contains.");
@@ -1365,8 +1496,9 @@ int main(int argc, char **argv) {
     const bool explicit_file_mode_directory = opts.print_files && !positional.empty() &&
         (positional.size() > 1 || !opts.expr_str.empty());
     std::error_code ec;
-    const bool paths_from_stdin = redirected_stdin && !explicit_file_mode_directory &&
-        (positional.empty() || !fs::is_directory(positional.front(), ec));
+    const bool paths_from_stdin = stdin_paths_requested || stdin_null ||
+        (redirected_stdin && !explicit_file_mode_directory &&
+         (positional.empty() || !fs::is_directory(positional.front(), ec)));
     const size_t directory_count = paths_from_stdin ? 0 : 1;
     const size_t pattern_count = opts.expr_str.empty() ? 1 : 0;
 
@@ -1418,9 +1550,9 @@ int main(int argc, char **argv) {
         std::vector<std::string> stdin_paths;
         if (paths_from_stdin) {
             std::string path;
-            while (!interrupted && std::getline(std::cin, path)) {
+            while (!interrupted && std::getline(std::cin, path, stdin_null ? '\0' : '\n')) {
                 if (path.find('\0') != std::string::npos)
-                    throw std::runtime_error("stdin paths must be newline-delimited and cannot contain NUL bytes.");
+                    throw std::runtime_error("NUL byte in newline-delimited input. Use --stdin0 for NUL-delimited paths.");
                 if (!path.empty())
                     stdin_paths.push_back(path);
             }
@@ -1430,11 +1562,36 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("could not read paths from stdin.");
         }
 
-        const auto visit_matches = [&](const auto &visit) {
+        const auto find_matches = [&](const auto &visit) {
             if (paths_from_stdin)
                 visit_stdin_paths(stdin_paths, matcher, visit);
             else
                 walk_matches(positional.front(), matcher, visit);
+        };
+        const auto visit_matches = [&](const auto &visit) {
+            if (!opts.sort_matches) {
+                find_matches(visit);
+                return;
+            }
+            struct Match {
+                std::string path;
+                size_t line_number;
+                std::string text;
+            };
+            std::vector<Match> matches;
+            find_matches([&](const std::string &path, size_t line_number, std::string_view text) {
+                matches.push_back({path, line_number, std::string(text)});
+                return true;
+            });
+            if (interrupted)
+                return;
+            std::ranges::sort(matches, [](const Match &left, const Match &right) {
+                return std::tie(left.path, left.line_number) < std::tie(right.path, right.line_number);
+            });
+            for (const auto &match : matches) {
+                if (interrupted || !visit(match.path, match.line_number, match.text))
+                    break;
+            }
         };
 
         if (opts.print_files) {
@@ -1449,18 +1606,20 @@ int main(int argc, char **argv) {
         }
 
         const auto &input = positional[directory_count];
+        const auto command_arguments = std::span<const std::string>(positional).subspan(pattern_index + pattern_count);
         size_t index = (opts.collect_all) ? 1 : 2;
         std::vector<std::string> args;
         if (!opts.collect_all)
             args.push_back("filename");
-        const size_t extra_start = pattern_index + pattern_count;
-        for (size_t i = extra_start; i < positional.size(); ++i) {
-            if (!input.contains(std::format("%{}", index))) {
-                print_error(std::format("command has no placeholder %{} for extra argument \"{}\"", index, positional[i]));
-                return EXIT_FAILURE;
+        if (!exec_argv) {
+            for (const auto &argument : command_arguments) {
+                if (!input.contains(std::format("%{}", index))) {
+                    print_error(std::format("command has no placeholder %{} for extra argument \"{}\"", index, argument));
+                    return EXIT_FAILURE;
+                }
+                args.push_back(argument);
+                ++index;
             }
-            args.push_back(positional[i]);
-            ++index;
         }
         std::ifstream terminal;
         if (opts.confirm && !stdin_paths.empty()) {
@@ -1478,8 +1637,14 @@ int main(int argc, char **argv) {
             });
             if (interrupted)
                 return 130;
-            if (files.empty() && (matcher.content || paths_from_stdin))
+            if (files.empty() && (matcher.content || paths_from_stdin || exec_argv))
                 return stats.search_failed ? EXIT_FAILURE : EXIT_SUCCESS;
+            if (exec_argv) {
+                proc_argv(input, command_arguments, {}, files, confirmation_input);
+                if (interrupted)
+                    return 130;
+                return stats.search_failed || stats.commands_failed > 0 ? EXIT_FAILURE : EXIT_SUCCESS;
+            }
             std::string all_files = join(files);
             if (proc_cmd(input, args, confirmation_input, all_files)) {
                 if (opts.verbose) {
@@ -1494,6 +1659,8 @@ int main(int argc, char **argv) {
         }
 
         visit_matches([&](const std::string &fullpath, size_t, std::string_view) {
+            if (exec_argv)
+                return proc_argv(input, command_arguments, fullpath, {}, confirmation_input);
             args[0] = fullpath;
             return proc_cmd(input, args, confirmation_input);
         });
