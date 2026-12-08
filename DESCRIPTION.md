@@ -137,7 +137,7 @@ The following options are documented in the current repository README and built-
 | `-z` | `--regex-match` | use full regex match instead of regex search |
 | `-b` | `--glob` | treat the main pattern as a glob |
 | `-n` | `--dry-run` | print commands without executing them |
-| `-v` | `--verbose` | print each command before running it |
+| `-v` | `--verbose` | print each expanded command to stdout before running it |
 | `-a` | `--all` | include hidden files and directories |
 | `-l` | `--list-all` | collect all matches and invoke the command once |
 | `-d N` | `--depth N` | maximum recursion depth, `0` means current directory only |

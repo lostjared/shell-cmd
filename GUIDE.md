@@ -129,7 +129,7 @@ shell-cmd --files [options] <path> [pattern]
 | | `--ignore-case` | Ignore case in path and content patterns |
 | | `--smart-case` | Ignore case in each pattern that contains no ASCII uppercase letters |
 | `-n` | `--dry-run` | **Dry-run** — print each command but don’t execute it |
-| `-v` | `--verbose` | **Verbose** — print each command before executing it |
+| `-v` | `--verbose` | Print each expanded command to stdout before running it |
 | `-a` | `--all` | **All files** — include hidden files and directories |
 | `-l` | `--list-all` | **List all** — collect all matches and run command once with `%0` = all matched paths |
 | `-d N` | `--depth N` | **Max depth** — limit recursion (0 = current directory only) |
@@ -305,7 +305,7 @@ Check syntax of all `.sh` files with verbose output:
 shell-cmd -v . "bash -n %1" ".*\.sh$"
 ```
 
-`-v` prints each command as it runs, so you see:
+`-v` writes each expanded command to stdout before launching it:
 
 ```
 bash -n ./deploy.sh

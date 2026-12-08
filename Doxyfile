@@ -4,7 +4,7 @@
 # Project
 #---------------------------------------------------------------------------
 PROJECT_NAME           = "shell-cmd"
-PROJECT_NUMBER         = "v1.2"
+PROJECT_NUMBER         = "v1.4.0"
 PROJECT_BRIEF          = "Recursively find files matching a regex and execute a shell command for each match."
 PROJECT_LOGO           =
 OUTPUT_DIRECTORY       = docs
@@ -52,25 +52,19 @@ GENERATE_MAN           = NO
 GENERATE_XML           = NO
 
 #---------------------------------------------------------------------------
-# Dark theme (doxygen-awesome-css)
+# HTML appearance
 #---------------------------------------------------------------------------
-HTML_EXTRA_STYLESHEET  = doxygen-awesome-css/doxygen-awesome.css
 HTML_COLORSTYLE        = DARK
-HTML_COLORSTYLE_HUE    = 209
-HTML_COLORSTYLE_SAT    = 175
-HTML_COLORSTYLE_GAMMA  = 113
 HTML_DYNAMIC_SECTIONS  = YES
 DISABLE_INDEX          = NO
-FULL_SIDEBAR           = NO
 
 #---------------------------------------------------------------------------
 # Diagrams (graphviz)
 #---------------------------------------------------------------------------
 HAVE_DOT               = YES
-CLASS_DIAGRAMS         = YES
+CLASS_GRAPH            = YES
 CALL_GRAPH             = YES
 CALLER_GRAPH           = YES
 GRAPHICAL_HIERARCHY    = YES
 DOT_IMAGE_FORMAT       = svg
 INTERACTIVE_SVG        = YES
-DOT_TRANSPARENT        = YES

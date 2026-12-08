@@ -10,7 +10,8 @@
  *          filters (@c -f / @c --expr) which allow combining @c glob(), @c regex(), and
  *          @c regex_match() predicates with boolean operators @c and, @c or, and @c not.
  * @see https://lostsidedead.biz
- * @license MIT
+ * @par License
+ * MIT
  */
 
 #include "argx.hpp"
@@ -105,7 +106,7 @@ enum class CaseMode {
 /// @brief Aggregates all runtime options parsed from the command line.
 struct Options {
     bool dry_run = false;                     ///< Print commands without executing.
-    bool verbose = false;                     ///< Print commands before executing.
+    bool verbose = false;                     ///< Print commands to stdout before executing.
     bool hidden = false;                      ///< Include hidden (dot) files/directories.
     int max_depth = -1;                       ///< Max recursion depth (-1 = unlimited).
     SizeFilter size_filter;                   ///< Optional size filter.
@@ -1038,23 +1039,24 @@ static bool run_command(const std::string &display, std::istream &confirmation_i
             return true;
     }
 
+    const bool parallel = opts.jobs > 1 && (!opts.collect_all || argv.empty());
+    if (parallel && !opts.dry_run) {
+        wait_for_slot();
+        if (stop_requested || interrupted)
+            return false;
+    }
+
     if (opts.verbose || opts.dry_run) {
-        if (use_color(1))
+        if (!opts.verbose && use_color(1))
             std::cout << std::format("\x1b[36m{}\x1b[0m\n", display);
         else
-            std::cout << display << "\n";
+            std::cout << display << '\n';
+        std::cout.flush();
     }
 
     if (opts.dry_run) {
         stats.commands_run++;
         return true;
-    }
-
-    const bool parallel = opts.jobs > 1 && (!opts.collect_all || argv.empty());
-    if (parallel) {
-        wait_for_slot();
-        if (stop_requested)
-            return false;
     }
 
     int ret = -1;
@@ -1153,9 +1155,14 @@ static bool proc_argv(const std::string &program, std::span<const std::string> a
 
     std::string display;
     if (opts.confirm || opts.verbose || opts.dry_run) {
-        display = std::format("{:?}", argv.front());
-        for (const auto &argument : std::span(argv).subspan(1))
-            display += std::format(" {:?}", argument);
+        for (const auto &argument : argv) {
+            if (!display.empty())
+                display += ' ';
+            if (opts.verbose)
+                display += "'" + replace_string(argument, "'", "'\\''") + "'";
+            else
+                display += std::format("{:?}", argument);
+        }
     }
     return run_command(display, confirmation_input, argv);
 }
@@ -1209,7 +1216,7 @@ void print_help(const char *prog) {
         << "  " << g << "-0, --null" << r << "          With --files, terminate each record with NUL instead of newline\n"
         << "                     In line text, escape NUL as \\0 and backslash as \\\\\n"
         << "  " << g << "-n, --dry-run" << r << "       dry-run, print commands without executing\n"
-        << "  " << g << "-v, --verbose" << r << "       verbose, print each command before running\n"
+        << "  " << g << "-v, --verbose" << r << "       print each expanded command to stdout before running\n"
         << "  " << g << "-a, --all" << r << "           include hidden files/directories\n"
         << "  " << g << "-l, --list-all" << r << "      collect all matches and invoke command once with %0=all-matches\n"
         << "  " << g << "-d, --depth N" << r << "       max recursion depth (0 = current dir only)\n"
@@ -1646,16 +1653,10 @@ int main(int argc, char **argv) {
                 return stats.search_failed || stats.commands_failed > 0 ? EXIT_FAILURE : EXIT_SUCCESS;
             }
             std::string all_files = join(files);
-            if (proc_cmd(input, args, confirmation_input, all_files)) {
-                if (opts.verbose) {
-                    std::cout << std::format("Success command file list: {} .\n", all_files);
-                }
+            if (proc_cmd(input, args, confirmation_input, all_files))
                 return stats.search_failed ? EXIT_FAILURE : EXIT_SUCCESS;
-            } else {
-                std::cout << "List all command failed.\n";
-                return EXIT_FAILURE;
-            }
-            return EXIT_SUCCESS;
+            std::cerr << "List all command failed.\n";
+            return EXIT_FAILURE;
         }
 
         visit_matches([&](const std::string &fullpath, size_t, std::string_view) {

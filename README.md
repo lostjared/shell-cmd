@@ -79,7 +79,7 @@ Each argument supports `%0`, `%1`, `%b`, and `%e` substitution. Write `%%` for a
 | `-i` | `--glob-exclude` | Treat the exclude pattern (`-x`) as a glob instead of regex |
 | `-f EXPR` | `--expr EXPR` | Compose `glob()`, `regex()`, and `regex_match()` with `and`/`or`/`not` to replace the positional pattern |
 | `-n` | `--dry-run` | Dry-run — print commands without executing |
-| `-v` | `--verbose` | Verbose — print each command before running |
+| `-v` | `--verbose` | Print each expanded command to stdout before running it |
 | `-a` | `--all` | Include hidden files and directories |
 | `-l` | `--list-all` | Run one command with `%0` set to a space-delimited list of all matched paths |
 | `-d N` | `--depth N` | Max recursion depth (0 = current directory only) |
@@ -518,6 +518,12 @@ find . -regex '.*\.txt$' -exec sh -c 'cp "$1" "/tmp/backup/$(basename "$1")"' _ 
 ```
 
 In short, `shell-cmd` offers a more ergonomic command-templating experience with built-in dry-run, parallel execution, confirm mode, stop-on-error, exclude patterns (regex or glob), composable expression filters (`--expr` with `and`/`or`/`not`), and summary statistics.
+
+## Build the documentation site
+
+Run `python3 build-docs.py` with Doxygen and Graphviz installed, then publish the
+contents of `docs/html`. The build adds a content fingerprint to the JavaScript and
+CSS filenames so browsers fetch fresh assets when they change.
 
 ## License
 
