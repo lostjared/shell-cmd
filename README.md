@@ -21,11 +21,18 @@ sudo make install
 ## Usage
 
 ```
-shell-cmd [options] [--exec-cmd] path "command %1 [%2 %3..]" pattern [extra_args..]
-shell-cmd --files [options] path [pattern]
+shell-cmd [options] [--exec-cmd] [directory] "command %1 [%2 %3..]" pattern [extra_args..]
+shell-cmd --files [options] [directory] [pattern]
 ```
 
 Pass option values separately (`-d 1`, `--depth 1`) or attach them (`-d1`, `--depth=1`). Short flags can be grouped, as in `shell-cmd --files -a0 .`. Use an attached value for a pattern starting with a dash when passing it to an option such as `--exclude=-draft`.
+
+Omit the directory to read paths from piped or redirected stdin, one per line. Each directory is searched recursively and each file is checked directly. An existing directory in the first positional argument takes precedence over stdin, including `.`. If a pattern also names an existing directory, pass it through `--expr` to search stdin paths. When stdin supplies paths, `--confirm` reads replies from the controlling terminal.
+
+```bash
+echo "." | shell-cmd --files --smart-case '\.cpp$'
+printf '%s\n' ./cmd.cpp ./argx.hpp | shell-cmd 'wc -l -- %1' '\.(cpp|hpp)$'
+```
 
 ### Placeholders
 
@@ -113,7 +120,7 @@ Patterns apply to paths. Use a positional regex, glob, or literal pattern, or re
 
 ### Default: Regex Search
 
-By default, the third positional argument is an **ECMAScript regex** tested as a **substring search** against each file's full path. If the pattern appears anywhere in the path, the file matches.
+By default, the pattern is an **ECMAScript regex** tested as a **substring search** against each file's full path. If the pattern appears anywhere in the path, the file matches.
 
 ```bash
 # Matches any path containing ".cpp" — e.g. ./src/main.cpp, ./lib/foo.cpp

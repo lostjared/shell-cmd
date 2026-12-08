@@ -135,7 +135,7 @@ struct Stats {
     int files_matched = 0;   ///< Number of entries that matched all filters.
     int commands_run = 0;    ///< Number of commands executed (or printed in dry-run).
     int commands_failed = 0; ///< Number of commands that returned non-zero.
-    bool content_read_failed = false; ///< Whether a file could not be searched.
+    bool search_failed = false; ///< Whether an input path or file could not be searched.
 };
 
 static Stats stats;                           ///< Global execution statistics.
@@ -153,7 +153,8 @@ static void sigint_handler(int /*sig*/) {
 
 std::string glob_to_regex(const std::string &glob);
 bool matches_filters(const fs::directory_entry &entry);
-bool proc_cmd(const std::string &cmd, std::span<const std::string> text, std::string file_string = "");
+bool proc_cmd(const std::string &cmd, std::span<const std::string> text,
+              std::istream &confirmation_input, std::string file_string = "");
 void wait_for_slot();
 void wait_all();
 std::string replace_string(std::string orig, const std::string &with, const std::string &rep);
@@ -711,7 +712,7 @@ static bool search_content(const fs::directory_entry &entry, const std::string &
     std::ifstream file(entry.path(), std::ios::binary);
     if (!file) {
         print_error(std::format("could not open file for content search: {}", fullpath));
-        stats.content_read_failed = true;
+        stats.search_failed = true;
         return true;
     }
 
@@ -737,9 +738,34 @@ static bool search_content(const fs::directory_entry &entry, const std::string &
         return false;
     if (file.bad() || !file.eof()) {
         print_error(std::format("could not read file for content search: {}", fullpath));
-        stats.content_read_failed = true;
+        stats.search_failed = true;
     }
     return true;
+}
+
+static bool include_name(const fs::directory_entry &entry, const PathMatcher &matcher) {
+    const auto name = entry.path().filename().string();
+    return (opts.hidden || !name.starts_with('.')) &&
+           (!matcher.exclude || !regex_matches(name, *matcher.exclude));
+}
+
+template <typename Visitor>
+static bool visit_entry(const fs::directory_entry &entry, const PathMatcher &matcher,
+                        const Visitor &visit, bool is_directory) {
+    std::error_code ec;
+    const bool candidate = is_directory ? opts.type_filter == 'd'
+                                        : entry.is_regular_file(ec) || entry.is_symlink(ec);
+    if (!candidate)
+        return true;
+
+    const auto fullpath = entry.path().string();
+    if (!matcher.matches(fullpath) || !matches_filters(entry))
+        return true;
+    if (matcher.content)
+        return search_content(entry, fullpath, *matcher.content, visit);
+
+    ++stats.files_matched;
+    return visit(fullpath, 0, std::string_view{});
 }
 
 /// Walk the tree depth-first and visit each entry that passes all filters.
@@ -754,34 +780,47 @@ static bool walk_matches(const fs::path &path, const PathMatcher &matcher, const
     for (const auto &entry : dir) {
         if (stop_requested || interrupted)
             return false;
-        auto filename = entry.path().filename().string();
-        if (!opts.hidden && filename.starts_with('.'))
-            continue;
-        if (matcher.exclude && regex_matches(filename, *matcher.exclude))
+        if (!include_name(entry, matcher))
             continue;
 
         std::error_code ec;
         bool is_directory = entry.is_directory(ec);
-        bool candidate = is_directory ? opts.type_filter == 'd'
-                                      : entry.is_regular_file(ec) || entry.is_symlink(ec);
-        if (candidate) {
-            auto fullpath = entry.path().string();
-            if (matcher.matches(fullpath) && matches_filters(entry)) {
-                if (matcher.content) {
-                    if (!search_content(entry, fullpath, *matcher.content, visit))
-                        return false;
-                } else {
-                    ++stats.files_matched;
-                    if (!visit(fullpath, 0, std::string_view{}))
-                        return false;
-                }
-            }
-        }
+        if (!visit_entry(entry, matcher, visit, is_directory))
+            return false;
 
         if (is_directory && !walk_matches(entry.path(), matcher, visit, depth + 1))
             return false;
     }
     return true;
+}
+
+/// Search stdin directories as roots and check stdin files directly.
+template <typename Visitor>
+static void visit_stdin_paths(std::span<const std::string> paths, const PathMatcher &matcher,
+                              const Visitor &visit) {
+    for (const auto &path : paths) {
+        if (stop_requested || interrupted)
+            return;
+        try {
+            fs::directory_entry entry(path);
+            if (!fs::exists(entry.symlink_status())) {
+                print_error(std::format("stdin path does not exist: {}", path));
+                stats.search_failed = true;
+                continue;
+            }
+
+            std::error_code ec;
+            if (entry.is_directory(ec)) {
+                if (!walk_matches(path, matcher, visit))
+                    return;
+            } else if (include_name(entry, matcher) && !visit_entry(entry, matcher, visit, false)) {
+                return;
+            }
+        } catch (const fs::filesystem_error &e) {
+            print_error(e.what());
+            stats.search_failed = true;
+        }
+    }
 }
 
 static bool print_match(const std::string &path, size_t line_number, std::string_view line) {
@@ -935,10 +974,12 @@ std::string join(std::vector<std::string> &v) {
  *   - Supports confirm mode, dry-run, parallel forking, and stop-on-error.
  * @param cmd  The command template string.
  * @param text Span of strings: text[0] is the matched file path, text[1+] are extras.
+ * @param confirmation_input Stream used to read confirmation replies.
  * @param file_string When --list-all is set, contains all matched paths joined by spaces.
  * @return true to continue processing, false to stop (stop-on-error triggered).
  */
-bool proc_cmd(const std::string &cmd, std::span<const std::string> text, std::string file_string) {
+bool proc_cmd(const std::string &cmd, std::span<const std::string> text,
+              std::istream &confirmation_input, std::string file_string) {
     std::string r = cmd;
     if (!text.empty()) {
         if (file_string.empty()) {
@@ -975,7 +1016,8 @@ bool proc_cmd(const std::string &cmd, std::span<const std::string> text, std::st
         else
             std::cout << std::format("Execute: {} ? [y/N] ", r);
         std::string answer;
-        std::getline(std::cin, answer);
+        std::cout.flush();
+        std::getline(confirmation_input, answer);
         if (answer != "y" && answer != "Y")
             return true;
     }
@@ -1037,9 +1079,11 @@ void print_help(const char *prog) {
     std::string g = co ? "\x1b[32m" : "";
     std::string r = co ? "\x1b[0m" : "";
     std::cout
-        << b << "usage:" << r << " " << bw << prog << r << " [options] [--exec-cmd] path \"command %1 [%2 %3..]\" pattern [extra_args..]\n"
-        << "       " << bw << prog << r << " --files [options] path [pattern]\n\n"
+        << b << "usage:" << r << " " << bw << prog << r << " [options] [--exec-cmd] [directory] \"command %1 [%2 %3..]\" pattern [extra_args..]\n"
+        << "       " << bw << prog << r << " --files [options] [directory] [pattern]\n\n"
         << bw << "Recursively find matching paths and list them or run a command for each." << r << "\n\n"
+        << "Omit the directory to read paths from stdin, one per line.\n"
+        << "An existing directory in the directory position takes precedence.\n\n"
         << by << "placeholders:" << r << "\n"
         << "  " << g << "%0" << r << "          filename only (no path, per-match mode)\n"
         << "  " << g << "%1" << r << "          full path to matched file\n"
@@ -1314,26 +1358,37 @@ int main(int argc, char **argv) {
         print_error("--fixed-strings cannot be combined with --glob or --expr.");
         return EXIT_FAILURE;
     }
+
+    struct stat stdin_stat {};
+    const bool redirected_stdin = fstat(STDIN_FILENO, &stdin_stat) == 0 &&
+        (S_ISFIFO(stdin_stat.st_mode) || S_ISREG(stdin_stat.st_mode) || S_ISSOCK(stdin_stat.st_mode));
+    const bool explicit_file_mode_directory = opts.print_files && !positional.empty() &&
+        (positional.size() > 1 || !opts.expr_str.empty());
+    std::error_code ec;
+    const bool paths_from_stdin = redirected_stdin && !explicit_file_mode_directory &&
+        (positional.empty() || !fs::is_directory(positional.front(), ec));
+    const size_t directory_count = paths_from_stdin ? 0 : 1;
+    const size_t pattern_count = opts.expr_str.empty() ? 1 : 0;
+
     if (opts.print_files) {
         if (opts.collect_all) {
             print_error("--files cannot be combined with --list-all.");
             return EXIT_FAILURE;
         }
-        if (positional.empty() || positional.size() > (opts.expr_str.empty() ? 2u : 1u)) {
-            print_error("--files requires a path and accepts one optional pattern or --expr.");
+        if (positional.size() < directory_count || positional.size() > directory_count + pattern_count) {
+            print_error("--files requires a directory or paths from stdin and accepts one optional pattern or --expr.");
             return EXIT_FAILURE;
         }
-    } else if (positional.size() < (opts.expr_str.empty() ? 3u : 2u)) {
+    } else if (positional.size() < directory_count + 1 + pattern_count) {
         print_error(opts.expr_str.empty()
-                        ? "at least three positional arguments required (or use --expr)."
-                        : "at least two positional arguments required with --expr.");
+                        ? "a directory or paths from stdin, a command, and a pattern are required."
+                        : "a directory or paths from stdin and a command are required with --expr.");
         print_help(argv[0]);
         return EXIT_FAILURE;
     }
 
     try {
-        const auto &path = positional[0];
-        const size_t pattern_index = opts.print_files ? 1 : 2;
+        const size_t pattern_index = directory_count + (opts.print_files ? 0 : 1);
         PathMatcher matcher;
         if (!opts.expr_str.empty()) {
             matcher.expression = ExprParser(opts.expr_str).parse();
@@ -1360,23 +1415,45 @@ int main(int argc, char **argv) {
             }
         }
 
+        std::vector<std::string> stdin_paths;
+        if (paths_from_stdin) {
+            std::string path;
+            while (!interrupted && std::getline(std::cin, path)) {
+                if (path.find('\0') != std::string::npos)
+                    throw std::runtime_error("stdin paths must be newline-delimited and cannot contain NUL bytes.");
+                if (!path.empty())
+                    stdin_paths.push_back(path);
+            }
+            if (interrupted)
+                return 130;
+            if (std::cin.bad() || !std::cin.eof())
+                throw std::runtime_error("could not read paths from stdin.");
+        }
+
+        const auto visit_matches = [&](const auto &visit) {
+            if (paths_from_stdin)
+                visit_stdin_paths(stdin_paths, matcher, visit);
+            else
+                walk_matches(positional.front(), matcher, visit);
+        };
+
         if (opts.print_files) {
-            walk_matches(path, matcher, print_match);
+            visit_matches(print_match);
             if (interrupted)
                 return 130;
             if (!std::cout.flush()) {
                 print_error("could not write search results.");
                 return EXIT_FAILURE;
             }
-            return stats.content_read_failed ? EXIT_FAILURE : EXIT_SUCCESS;
+            return stats.search_failed ? EXIT_FAILURE : EXIT_SUCCESS;
         }
 
-        const auto &input = positional[1];
+        const auto &input = positional[directory_count];
         size_t index = (opts.collect_all) ? 1 : 2;
         std::vector<std::string> args;
         if (!opts.collect_all)
             args.push_back("filename");
-        size_t extra_start = opts.expr_str.empty() ? 3 : 2;
+        const size_t extra_start = pattern_index + pattern_count;
         for (size_t i = extra_start; i < positional.size(); ++i) {
             if (!input.contains(std::format("%{}", index))) {
                 print_error(std::format("command has no placeholder %{} for extra argument \"{}\"", index, positional[i]));
@@ -1385,22 +1462,30 @@ int main(int argc, char **argv) {
             args.push_back(positional[i]);
             ++index;
         }
+        std::ifstream terminal;
+        if (opts.confirm && !stdin_paths.empty()) {
+            terminal.open("/dev/tty");
+            if (!terminal)
+                throw std::runtime_error("--confirm requires a terminal when reading paths from stdin.");
+        }
+        std::istream &confirmation_input = terminal.is_open() ? terminal : std::cin;
+
         if (opts.collect_all) {
             std::vector<std::string> files;
-            walk_matches(path, matcher, [&files](const std::string &fullpath, size_t, std::string_view) {
+            visit_matches([&files](const std::string &fullpath, size_t, std::string_view) {
                 files.push_back(fullpath);
                 return true;
             });
             if (interrupted)
                 return 130;
-            if (matcher.content && files.empty())
-                return stats.content_read_failed ? EXIT_FAILURE : EXIT_SUCCESS;
+            if (files.empty() && (matcher.content || paths_from_stdin))
+                return stats.search_failed ? EXIT_FAILURE : EXIT_SUCCESS;
             std::string all_files = join(files);
-            if (proc_cmd(input, args, all_files)) {
+            if (proc_cmd(input, args, confirmation_input, all_files)) {
                 if (opts.verbose) {
                     std::cout << std::format("Success command file list: {} .\n", all_files);
                 }
-                return stats.content_read_failed ? EXIT_FAILURE : EXIT_SUCCESS;
+                return stats.search_failed ? EXIT_FAILURE : EXIT_SUCCESS;
             } else {
                 std::cout << "List all command failed.\n";
                 return EXIT_FAILURE;
@@ -1408,9 +1493,9 @@ int main(int argc, char **argv) {
             return EXIT_SUCCESS;
         }
 
-        walk_matches(path, matcher, [&input, &args](const std::string &fullpath, size_t, std::string_view) {
+        visit_matches([&](const std::string &fullpath, size_t, std::string_view) {
             args[0] = fullpath;
-            return proc_cmd(input, args);
+            return proc_cmd(input, args, confirmation_input);
         });
         if (opts.jobs > 1)
             wait_all();
@@ -1453,5 +1538,5 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
-    return stats.commands_failed > 0 || stats.content_read_failed ? EXIT_FAILURE : EXIT_SUCCESS;
+    return stats.commands_failed > 0 || stats.search_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }
