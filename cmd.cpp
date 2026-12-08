@@ -1027,23 +1027,33 @@ bool proc_cmd(const std::string &cmd, std::span<const std::string> text,
 /// Display, confirm, and run a shell command or an explicit argument vector.
 static bool run_command(const std::string &display, std::istream &confirmation_input,
                         std::span<std::string> argv) {
-    if (opts.confirm) {
-        if (use_color(1))
-            std::cout << std::format("\x1b[1;33mExecute:\x1b[0m {} \x1b[1m[y/N]\x1b[0m ", display);
-        else
-            std::cout << std::format("Execute: {} ? [y/N] ", display);
-        std::string answer;
-        std::cout.flush();
-        std::getline(confirmation_input, answer);
-        if (answer != "y" && answer != "Y")
-            return true;
-    }
-
     const bool parallel = opts.jobs > 1 && (!opts.collect_all || argv.empty());
     if (parallel && !opts.dry_run) {
         wait_for_slot();
         if (stop_requested || interrupted)
             return false;
+    }
+
+    if (opts.confirm) {
+        while (true) {
+            if (interrupted)
+                return false;
+            if (!confirmation_input)
+                return true;
+            if (use_color(1))
+                std::cout << std::format("\x1b[1;33mExecute:\x1b[0m {} ? \x1b[1m[y/N]\x1b[0m ", display);
+            else
+                std::cout << std::format("Execute: {} ? [y/N] ", display);
+            std::cout.flush();
+
+            std::string answer;
+            if (!std::getline(confirmation_input, answer) || answer.empty() || answer == "n" || answer == "N")
+                return !interrupted;
+            if (interrupted)
+                return false;
+            if (answer == "y" || answer == "Y")
+                break;
+        }
     }
 
     if (opts.verbose || opts.dry_run) {
@@ -1158,7 +1168,7 @@ static bool proc_argv(const std::string &program, std::span<const std::string> a
         for (const auto &argument : argv) {
             if (!display.empty())
                 display += ' ';
-            if (opts.verbose)
+            if (opts.confirm || opts.verbose)
                 display += "'" + replace_string(argument, "'", "'\\''") + "'";
             else
                 display += std::format("{:?}", argument);
@@ -1233,7 +1243,7 @@ void print_help(const char *prog) {
         << "  " << g << "-f, --expr EXPR" << r << "     filter expression: glob(), regex(), regex_match(),\n"
         << "                      combined with and/or/not and parentheses. Replaces pattern\n"
         << "  " << g << "-e, --stop-on-error" << r << " stop on first command failure\n"
-        << "  " << g << "-c, --confirm" << r << "       prompt for confirmation before each command\n"
+        << "  " << g << "-c, --confirm" << r << "       show each command and ask [y/N] before running\n"
         << "  " << g << "-j, --jobs N" << r << "        run N commands in parallel (default: 1)\n"
         << "  " << g << "-w, --shell SHELL" << r << "   shell to use for execution (default: /bin/bash)\n"
         << "  " << g << "-h, --help" << r << "          show this help\n"
@@ -1653,7 +1663,10 @@ int main(int argc, char **argv) {
                 return stats.search_failed || stats.commands_failed > 0 ? EXIT_FAILURE : EXIT_SUCCESS;
             }
             std::string all_files = join(files);
-            if (proc_cmd(input, args, confirmation_input, all_files))
+            const bool completed = proc_cmd(input, args, confirmation_input, all_files);
+            if (interrupted)
+                return 130;
+            if (completed)
                 return stats.search_failed ? EXIT_FAILURE : EXIT_SUCCESS;
             std::cerr << "List all command failed.\n";
             return EXIT_FAILURE;

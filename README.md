@@ -91,7 +91,7 @@ Each argument supports `%0`, `%1`, `%b`, and `%e` substitution. Write `%%` for a
 | `-t TYPE` | `--type TYPE` | Filter by type: `f` (file), `d` (directory), `l` (symlink) |
 | `-x REGEX` | `--exclude REGEX` | Exclude files/directories matching REGEX (or a glob when combined with `-i`) |
 | `-e` | `--stop-on-error` | Stop on first command failure |
-| `-c` | `--confirm` | Prompt for confirmation before each command |
+| `-c` | `--confirm` | Show each expanded command and ask `[y/N]` before running it |
 | `-j N` | `--jobs N` | Run N commands in parallel (default: 1) |
 | `-w SHELL` | `--shell SHELL` | Shell to use for execution (default: `/bin/bash`) |
 | `-h` | `--help` | Show help |

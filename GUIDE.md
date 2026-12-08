@@ -143,7 +143,7 @@ shell-cmd --files [options] <path> [pattern]
 | `-i` | `--glob-exclude` | **Glob exclude** — treat the exclude pattern as a glob instead of regex |
 | `-f EXPR` | `--expr EXPR` | Compose `glob()`, `regex()`, and `regex_match()` with `and`/`or`/`not` in place of the positional pattern |
 | `-e` | `--stop-on-error` | **Stop on error** — halt on first command failure |
-| `-c` | `--confirm` | **Confirm** — prompt yes/no before each command |
+| `-c` | `--confirm` | Show each expanded command and ask `[y/N]` before running it |
 | `-j N` | `--jobs N` | **Parallel** — run N commands concurrently (default: 1) |
 | `-w SHELL` | `--shell SHELL` | **Shell** — shell to use for execution (default: `/bin/bash`) |
 | `-h` | `--help` | **Help** — show usage information |
@@ -543,6 +543,9 @@ Output:
 ```
 Execute: rm /tmp/old.bak ? [y/N]
 ```
+
+Enter `y` to run the displayed command, or `n` or Enter to skip it. The prompt
+accepts uppercase answers and repeats for other input.
 
 ### 31. Stop on Error
 
