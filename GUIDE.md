@@ -125,6 +125,8 @@ shell-cmd --files [options] <path> [pattern]
 | | `--contains REGEX` | Keep files with a line matching the content regex |
 | | `--exec-cmd` | Explicitly select command mode, which is also the default |
 | | `--line-number` | With `--contains`, print each matching line as `path:line:text`. Implies `--files` |
+| | `--take N` | Use at most the first N matches |
+| | `--range START,STOP` | Use matches from the zero-based index START up to but excluding STOP |
 | `-F` | `--fixed-strings` | Match the positional pattern as literal text |
 | | `--ignore-case` | Ignore case in path and content patterns |
 | | `--smart-case` | Ignore case in each pattern that contains no ASCII uppercase letters |

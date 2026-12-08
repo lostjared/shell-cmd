@@ -74,6 +74,8 @@ Each argument supports `%0`, `%1`, `%b`, and `%e` substitution. Write `%%` for a
 | | `--stdin` | Read newline-delimited paths from stdin |
 | | `--stdin0` | Read NUL-delimited paths from stdin |
 | | `--sort` | Sort matches by path and line number. With parallel jobs, commands start in sorted order and can finish in any order |
+| | `--take N` | Use at most the first N matches |
+| | `--range START,STOP` | Use matches from the zero-based index START up to but excluding STOP |
 | | `--line-number` | With `--contains`, print each matching line as `path:line:text`. Implies `--files` |
 | `-0` | `--null` | Terminate each output record with a NUL byte in `--files` mode |
 | `-i` | `--glob-exclude` | Treat the exclude pattern (`-x`) as a glob instead of regex |
@@ -112,6 +114,23 @@ shell-cmd --files -0 --glob . '*.cpp' | xargs -0 -r wc -l --
 ```
 
 `--files` writes one path per line by default and exits successfully when there are no matches. `-0` ends each record with a NUL byte, so paths containing newlines remain unambiguous. `--files` cannot be combined with `--list-all`. Execution options such as `--dry-run` and `--jobs` have no effect in this mode.
+
+## Select a Slice of Matches
+
+Run a command on the first three matches in traversal order, or list the second
+through fourth matches in sorted order.
+
+```bash
+shell-cmd --take 3 . 'cat %1' '\.cpp$'
+shell-cmd --files --sort --range 1,4 . '\.cpp$'
+```
+
+Selection happens after filtering and any requested sorting. With both options,
+`--take` caps the number of results from `--range`. A stop index beyond the end
+selects through the last match. `--take 0` and equal range bounds select nothing.
+With `--line-number`, each matching line counts as one result. With
+`--list-all`, the batch receives the selected paths and runs only if the
+selection is nonempty.
 
 ## Search File Contents
 

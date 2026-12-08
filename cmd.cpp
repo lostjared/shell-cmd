@@ -133,6 +133,9 @@ struct Options {
     std::optional<std::string> content_pattern; ///< Regex matched against each line of a file.
     bool line_number = false;                 ///< List a record for each matching line.
     bool sort_matches = false;                ///< Sort results by path and line number.
+    std::optional<size_t> take;               ///< Maximum number of selected matches.
+    size_t range_start = 0;                   ///< Number of matches to skip.
+    std::optional<size_t> range_length;       ///< Number of matches in the requested range.
 };
 
 static Options opts; ///< Global runtime options.
@@ -1221,6 +1224,8 @@ void print_help(const char *prog) {
         << "  " << g << "--stdin" << r << "            Read newline-delimited paths from stdin and omit the directory\n"
         << "  " << g << "--stdin0" << r << "           Read NUL-delimited paths from stdin and omit the directory\n"
         << "  " << g << "--sort" << r << "             Sort matches by path, then line number\n"
+        << "  " << g << "--take N" << r << "           Use at most the first N matches in the selected range\n"
+        << "  " << g << "--range START,STOP" << r << " Use zero-based match indexes from START up to but excluding STOP\n"
         << "  " << g << "--line-number" << r << "      With --contains, print path:line:text (1-based)\n"
         << "                     Implies --files\n"
         << "  " << g << "-0, --null" << r << "          With --files, terminate each record with NUL instead of newline\n"
@@ -1283,7 +1288,9 @@ int main(int argc, char **argv) {
         LINE_NUMBER,
         STDIN_PATHS,
         STDIN0_PATHS,
-        SORT
+        SORT,
+        TAKE,
+        RANGE
     };
 
     arg::Argz parser(argc, argv);
@@ -1339,6 +1346,8 @@ int main(int argc, char **argv) {
         .addFlag(STDIN_PATHS, "stdin", "read newline-delimited paths from stdin")
         .addFlag(STDIN0_PATHS, "stdin0", "read NUL-delimited paths from stdin")
         .addFlag(SORT, "sort", "sort matches by path and line number")
+        .addFlagValue(TAKE, "take", "maximum number of matches to use")
+        .addFlagValue(RANGE, "range", "zero-based match range START,STOP")
         .addFlagValue(CONTAINS, "contains", "content regex", accepts_empty_filter)
         .addFlag(LINE_NUMBER, "line-number", "print matching lines with line numbers")
         .addFlag('0', "NUL-terminate paths")
@@ -1457,6 +1466,22 @@ int main(int argc, char **argv) {
             case SORT:
                 opts.sort_matches = true;
                 break;
+            case TAKE:
+                opts.take = parse_integer<size_t>(option.arg_value, "--take");
+                break;
+            case RANGE: {
+                const std::string_view bounds = option.arg_value;
+                const auto comma = bounds.find(',');
+                if (comma == std::string_view::npos)
+                    throw std::invalid_argument("--range requires START,STOP");
+                const auto start = parse_integer<size_t>(bounds.substr(0, comma), "--range");
+                const auto stop = parse_integer<size_t>(bounds.substr(comma + 1), "--range");
+                if (stop < start)
+                    throw std::invalid_argument("--range requires STOP to be at least START");
+                opts.range_start = start;
+                opts.range_length = stop - start;
+                break;
+            }
             case CONTAINS:
                 opts.content_pattern = option.arg_value;
                 break;
@@ -1586,8 +1611,22 @@ int main(int argc, char **argv) {
                 walk_matches(positional.front(), matcher, visit);
         };
         const auto visit_matches = [&](const auto &visit) {
+            constexpr auto unlimited = std::numeric_limits<size_t>::max();
+            size_t remaining = std::min(opts.take.value_or(unlimited), opts.range_length.value_or(unlimited));
+            if (remaining == 0)
+                return;
+
+            size_t skip = opts.range_start;
+            const auto select_match = [&](const std::string &path, size_t line_number, std::string_view text) {
+                if (skip > 0) {
+                    --skip;
+                    return true;
+                }
+                --remaining;
+                return visit(path, line_number, text) && remaining > 0;
+            };
             if (!opts.sort_matches) {
-                find_matches(visit);
+                find_matches(select_match);
                 return;
             }
             struct Match {
@@ -1606,7 +1645,7 @@ int main(int argc, char **argv) {
                 return std::tie(left.path, left.line_number) < std::tie(right.path, right.line_number);
             });
             for (const auto &match : matches) {
-                if (interrupted || !visit(match.path, match.line_number, match.text))
+                if (interrupted || !select_match(match.path, match.line_number, match.text))
                     break;
             }
         };
@@ -1639,12 +1678,16 @@ int main(int argc, char **argv) {
             }
         }
         std::ifstream terminal;
-        if (opts.confirm && !stdin_paths.empty()) {
-            terminal.open("/dev/tty");
-            if (!terminal)
-                throw std::runtime_error("--confirm requires a terminal when reading paths from stdin.");
-        }
-        std::istream &confirmation_input = terminal.is_open() ? terminal : std::cin;
+        const auto confirmation_stream = [&]() -> std::istream & {
+            if (!opts.confirm || !paths_from_stdin)
+                return std::cin;
+            if (!terminal.is_open()) {
+                terminal.open("/dev/tty");
+                if (!terminal)
+                    throw std::runtime_error("--confirm requires a terminal when reading paths from stdin.");
+            }
+            return terminal;
+        };
 
         if (opts.collect_all) {
             std::vector<std::string> files;
@@ -1654,8 +1697,9 @@ int main(int argc, char **argv) {
             });
             if (interrupted)
                 return 130;
-            if (files.empty() && (matcher.content || paths_from_stdin || exec_argv))
+            if (files.empty() && (matcher.content || paths_from_stdin || exec_argv || opts.take || opts.range_length))
                 return stats.search_failed ? EXIT_FAILURE : EXIT_SUCCESS;
+            auto &confirmation_input = confirmation_stream();
             if (exec_argv) {
                 proc_argv(input, command_arguments, {}, files, confirmation_input);
                 if (interrupted)
@@ -1673,6 +1717,7 @@ int main(int argc, char **argv) {
         }
 
         visit_matches([&](const std::string &fullpath, size_t, std::string_view) {
+            auto &confirmation_input = confirmation_stream();
             if (exec_argv)
                 return proc_argv(input, command_arguments, fullpath, {}, confirmation_input);
             args[0] = fullpath;
