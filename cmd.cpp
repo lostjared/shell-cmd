@@ -1,6 +1,6 @@
 /**
  * @file cmd.cpp
- * @brief shell-cmd v1.3 — Recursively find files matching a regex and execute a shell command for each match.
+ * @brief shell-cmd v1.4.0 Recursively find files matching a regex and execute a shell command for each match.
  * @details Walks a directory tree using std::filesystem, applies metadata filters (size, time,
  *          permissions, ownership, type), substitutes placeholders in a command template, and
  *          executes the resulting command for every matched entry. Supports parallel execution,
@@ -33,6 +33,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -106,6 +107,7 @@ enum class CaseMode {
 /// @brief Aggregates all runtime options parsed from the command line.
 struct Options {
     bool dry_run = false;                     ///< Print commands without executing.
+    std::string output_path;                  ///< Save expanded commands to this script.
     bool verbose = false;                     ///< Print commands to stdout before executing.
     bool hidden = false;                      ///< Include hidden (dot) files/directories.
     int max_depth = -1;                       ///< Max recursion depth (-1 = unlimited).
@@ -164,7 +166,8 @@ static void sigint_handler(int /*sig*/) {
 std::string glob_to_regex(const std::string &glob);
 bool matches_filters(const fs::directory_entry &entry);
 bool proc_cmd(const std::string &cmd, std::span<const std::string> text,
-              std::istream &confirmation_input, std::string file_string = "");
+              std::istream &confirmation_input, std::ostream *script,
+              std::string file_string = "");
 void wait_for_slot();
 void wait_all();
 std::string replace_string(std::string orig, const std::string &with, const std::string &rep);
@@ -975,8 +978,96 @@ std::string join(std::vector<std::string> &v) {
     return temp;
 }
 
+static std::string shell_quote(const std::string &value) {
+    return "'" + replace_string(value, "'", "'\\''") + "'";
+}
+
+static void begin_script(std::ostream &script, bool exec_argv, bool paths_from_stdin) {
+    script << "#!/bin/bash\n"
+           << "cd -- " << shell_quote(fs::current_path().string()) << " || exit 1\n";
+    if (paths_from_stdin)
+        script << "exec </dev/null\n";
+
+    script << "failed=0\n"
+           << "stop_on_error=" << opts.stop_on_error << "\n"
+           << "run_child() (\n";
+    if (exec_argv) {
+        script << "    exec -- \"$@\"\n";
+    } else {
+        const auto shell = fs::absolute(opts.shell);
+        script << "    exec -a " << shell_quote(opts.shell_name) << " -- "
+               << shell_quote(shell.string()) << " -c \"$1\"\n";
+    }
+    script << ")\n";
+
+    if (opts.jobs > 1 && !opts.collect_all) {
+        script << "jobs_limit=" << opts.jobs << "\n"
+               << R"(pids=()
+exec {saved_stdin}<&0
+run() {
+    if (( ${#pids[@]} >= jobs_limit )); then
+        wait "${pids[0]}" || failed=1
+        pids=("${pids[@]:1}")
+    fi
+    if (( stop_on_error && failed )); then
+        return
+    fi
+    run_child "$@" <&"$saved_stdin" {saved_stdin}<&- &
+    pids+=("$!")
+}
+)";
+    } else {
+        script << R"(run() {
+    local status=0
+    run_child "$@" || status=$?
+    if (( status == 130 )); then
+        exit 130
+    fi
+    if (( status != 0 )); then
+        failed=1
+        if (( stop_on_error )); then
+            exit 1
+        fi
+    fi
+}
+)";
+    }
+    script << '\n';
+}
+
+static int save_script(std::ostringstream &script) {
+    if (interrupted)
+        return 130;
+    if (stats.search_failed)
+        return EXIT_FAILURE;
+    if (opts.jobs > 1 && !opts.collect_all) {
+        script << R"(
+for pid in "${pids[@]}"; do
+    wait "$pid" || failed=1
+done
+)";
+    }
+    script << "\nexit \"$failed\"\n";
+    if (!script)
+        throw std::runtime_error("could not generate the command script");
+
+    std::ofstream output(opts.output_path, std::ios::binary | std::ios::noreplace);
+    if (!output)
+        throw std::runtime_error(std::format("could not create new script {}", opts.output_path));
+    output << script.view();
+    output.close();
+    if (!output || interrupted) {
+        std::error_code error;
+        fs::remove(opts.output_path, error);
+        if (!output)
+            throw std::runtime_error(std::format("could not write script {}", opts.output_path));
+        return 130;
+    }
+    return EXIT_SUCCESS;
+}
+
 static bool run_command(const std::string &display, std::istream &confirmation_input,
-                        std::span<std::string> argv = {});
+                        std::ostream *script, std::span<std::string> argv = {});
 
 /**
  * @brief Substitute placeholders in a command template and execute the result.
@@ -989,11 +1080,12 @@ static bool run_command(const std::string &display, std::istream &confirmation_i
  * @param cmd  The command template string.
  * @param text Span of strings: text[0] is the matched file path, text[1+] are extras.
  * @param confirmation_input Stream used to read confirmation replies.
+ * @param script Stream used to save commands when exporting a script.
  * @param file_string When --list-all is set, contains all matched paths joined by spaces.
  * @return true to continue processing, false to stop (stop-on-error triggered).
  */
 bool proc_cmd(const std::string &cmd, std::span<const std::string> text,
-              std::istream &confirmation_input, std::string file_string) {
+              std::istream &confirmation_input, std::ostream *script, std::string file_string) {
     std::string r = cmd;
     if (!text.empty()) {
         if (file_string.empty()) {
@@ -1024,12 +1116,21 @@ bool proc_cmd(const std::string &cmd, std::span<const std::string> text,
         }
     }
 
-    return run_command(r, confirmation_input);
+    return run_command(r, confirmation_input, script);
 }
 
 /// Display, confirm, and run a shell command or an explicit argument vector.
 static bool run_command(const std::string &display, std::istream &confirmation_input,
-                        std::span<std::string> argv) {
+                        std::ostream *script, std::span<std::string> argv) {
+    if (script) {
+        *script << "run";
+        if (argv.empty())
+            *script << ' ' << shell_quote(display);
+        for (const auto &argument : argv)
+            *script << ' ' << shell_quote(argument);
+        *script << '\n';
+        return true;
+    }
     const bool parallel = opts.jobs > 1 && (!opts.collect_all || argv.empty());
     if (parallel && !opts.dry_run) {
         wait_for_slot();
@@ -1127,7 +1228,7 @@ static bool run_command(const std::string &display, std::istream &confirmation_i
 
 static bool proc_argv(const std::string &program, std::span<const std::string> arguments,
                       std::string_view path, std::span<const std::string> files,
-                      std::istream &confirmation_input) {
+                      std::istream &confirmation_input, std::ostream *script) {
     const fs::path matched_path(path);
     const std::string filename = matched_path.filename().string();
     const std::string stem = matched_path.stem().string();
@@ -1167,17 +1268,17 @@ static bool proc_argv(const std::string &program, std::span<const std::string> a
     }
 
     std::string display;
-    if (opts.confirm || opts.verbose || opts.dry_run) {
+    if (!script && (opts.confirm || opts.verbose || opts.dry_run)) {
         for (const auto &argument : argv) {
             if (!display.empty())
                 display += ' ';
             if (opts.confirm || opts.verbose)
-                display += "'" + replace_string(argument, "'", "'\\''") + "'";
+                display += shell_quote(argument);
             else
                 display += std::format("{:?}", argument);
         }
     }
-    return run_command(display, confirmation_input, argv);
+    return run_command(display, confirmation_input, script, argv);
 }
 
 /**
@@ -1231,6 +1332,7 @@ void print_help(const char *prog) {
         << "  " << g << "-0, --null" << r << "          With --files, terminate each record with NUL instead of newline\n"
         << "                     In line text, escape NUL as \\0 and backslash as \\\\\n"
         << "  " << g << "-n, --dry-run" << r << "       dry-run, print commands without executing\n"
+        << "  " << g << "--output FILE" << r << "      save expanded commands to a new Bash script without running them\n"
         << "  " << g << "-v, --verbose" << r << "       print each expanded command to stdout before running\n"
         << "  " << g << "-a, --all" << r << "           include hidden files/directories\n"
         << "  " << g << "-l, --list-all" << r << "      collect all matches and invoke command once with %0=all-matches\n"
@@ -1290,7 +1392,8 @@ int main(int argc, char **argv) {
         STDIN0_PATHS,
         SORT,
         TAKE,
-        RANGE
+        RANGE,
+        OUTPUT
     };
 
     arg::Argz parser(argc, argv);
@@ -1348,6 +1451,7 @@ int main(int argc, char **argv) {
         .addFlag(SORT, "sort", "sort matches by path and line number")
         .addFlagValue(TAKE, "take", "maximum number of matches to use")
         .addFlagValue(RANGE, "range", "zero-based match range START,STOP")
+        .addFlagValue(OUTPUT, "output", "save commands to a new Bash script")
         .addFlagValue(CONTAINS, "contains", "content regex", accepts_empty_filter)
         .addFlag(LINE_NUMBER, "line-number", "print matching lines with line numbers")
         .addFlag('0', "NUL-terminate paths")
@@ -1469,6 +1573,9 @@ int main(int argc, char **argv) {
             case TAKE:
                 opts.take = parse_integer<size_t>(option.arg_value, "--take");
                 break;
+            case OUTPUT:
+                opts.output_path = option.arg_value;
+                break;
             case RANGE: {
                 const std::string_view bounds = option.arg_value;
                 const auto comma = bounds.find(',');
@@ -1525,6 +1632,10 @@ int main(int argc, char **argv) {
     }
     if (opts.null_separator && !opts.print_files) {
         print_error("--null requires --files.");
+        return EXIT_FAILURE;
+    }
+    if (!opts.output_path.empty() && opts.print_files) {
+        print_error("--output requires command mode.");
         return EXIT_FAILURE;
     }
     if (opts.fixed_strings && (opts.glob || !opts.expr_str.empty())) {
@@ -1677,9 +1788,13 @@ int main(int argc, char **argv) {
                 ++index;
             }
         }
+        std::ostringstream script;
+        std::ostream *script_output = opts.output_path.empty() ? nullptr : &script;
+        if (script_output)
+            begin_script(script, exec_argv, paths_from_stdin);
         std::ifstream terminal;
         const auto confirmation_stream = [&]() -> std::istream & {
-            if (!opts.confirm || !paths_from_stdin)
+            if (script_output || !opts.confirm || !paths_from_stdin)
                 return std::cin;
             if (!terminal.is_open()) {
                 terminal.open("/dev/tty");
@@ -1697,17 +1812,24 @@ int main(int argc, char **argv) {
             });
             if (interrupted)
                 return 130;
-            if (files.empty() && (matcher.content || paths_from_stdin || exec_argv || opts.take || opts.range_length))
+            if (files.empty() && (matcher.content || paths_from_stdin || exec_argv || opts.take || opts.range_length)) {
+                if (script_output)
+                    return save_script(script);
                 return stats.search_failed ? EXIT_FAILURE : EXIT_SUCCESS;
+            }
             auto &confirmation_input = confirmation_stream();
             if (exec_argv) {
-                proc_argv(input, command_arguments, {}, files, confirmation_input);
+                proc_argv(input, command_arguments, {}, files, confirmation_input, script_output);
+                if (script_output)
+                    return save_script(script);
                 if (interrupted)
                     return 130;
                 return stats.search_failed || stats.commands_failed > 0 ? EXIT_FAILURE : EXIT_SUCCESS;
             }
             std::string all_files = join(files);
-            const bool completed = proc_cmd(input, args, confirmation_input, all_files);
+            const bool completed = proc_cmd(input, args, confirmation_input, script_output, all_files);
+            if (script_output)
+                return save_script(script);
             if (interrupted)
                 return 130;
             if (completed)
@@ -1719,10 +1841,12 @@ int main(int argc, char **argv) {
         visit_matches([&](const std::string &fullpath, size_t, std::string_view) {
             auto &confirmation_input = confirmation_stream();
             if (exec_argv)
-                return proc_argv(input, command_arguments, fullpath, {}, confirmation_input);
+                return proc_argv(input, command_arguments, fullpath, {}, confirmation_input, script_output);
             args[0] = fullpath;
-            return proc_cmd(input, args, confirmation_input);
+            return proc_cmd(input, args, confirmation_input, script_output);
         });
+        if (script_output)
+            return save_script(script);
         if (opts.jobs > 1)
             wait_all();
 

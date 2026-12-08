@@ -81,6 +81,7 @@ Each argument supports `%0`, `%1`, `%b`, and `%e` substitution. Write `%%` for a
 | `-i` | `--glob-exclude` | Treat the exclude pattern (`-x`) as a glob instead of regex |
 | `-f EXPR` | `--expr EXPR` | Compose `glob()`, `regex()`, and `regex_match()` with `and`/`or`/`not` to replace the positional pattern |
 | `-n` | `--dry-run` | Dry-run — print commands without executing |
+| | `--output FILE` | Save expanded commands to a new Bash script |
 | `-v` | `--verbose` | Print each expanded command to stdout before running it |
 | `-a` | `--all` | Include hidden files and directories |
 | `-l` | `--list-all` | Run one command with `%0` set to a space-delimited list of all matched paths |
@@ -100,6 +101,21 @@ Each argument supports `%0`, `%1`, `%b`, and `%e` substitution. Write `%%` for a
 | | `--` | Treat all remaining arguments as positional |
 
 ---
+
+## Save Commands to Run Later
+
+```bash
+shell-cmd --output commands.sh --sort --take 3 . 'wc -l %1' '\.cpp$'
+bash commands.sh
+```
+
+`--output` writes the commands selected at export time to a new file. Bash
+replays them from the original working directory with their placeholders
+already expanded. Shell commands use the configured `--shell`, and
+`--exec-argv` preserves each argument separately. The script uses the requested
+job limit and stops launching commands when it observes a failure with
+`--stop-on-error`. Parallel scheduling can differ from a direct run. Export takes precedence over
+`--dry-run`, `--confirm`, and `--verbose`. Choose a path that does not exist.
 
 ## Listing Matching Paths
 
