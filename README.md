@@ -46,7 +46,7 @@ find . -type f -name '*.cpp' -print0 |
     shell-cmd --stdin0 --exec-argv --list-all -- wc '\.cpp$' -l -- '%0'
 ```
 
-Each argument supports `%0`, `%1`, `%b`, and `%e` substitution. Write `%%` for a literal percent sign before a placeholder character. With `--list-all`, a standalone `%0` expands to one argument per matched path. Each path stays a single argument even if it contains spaces, quotes, or newlines.
+Each argument supports `%0`, `%1`, `%b`, `%e`, and `%c` substitution. Write `%%` for a literal percent sign before a placeholder character. With `--list-all`, a standalone `%0` expands to one argument per matched path. Each path stays a single argument even if it contains spaces, quotes, or newlines.
 
 ### Placeholders
 
@@ -57,6 +57,16 @@ Each argument supports `%0`, `%1`, `%b`, and `%e` substitution. Write `%%` for a
 | `%2+` | Extra arguments from command line |
 | `%b` | Basename without extension (e.g., `report` from `report.txt`) |
 | `%e` | File extension including dot (e.g., `.txt`) |
+| `%c` | Zero-based index of the selected match in per-match mode |
+
+`%c` starts at zero after filtering, sorting, and slicing. Write `%%c` to
+pass a literal `%c`. For example, copy matching C++ files to `file0.cpp`,
+`file1.cpp`, and so on in sorted order.
+
+```bash
+mkdir -p copydir
+shell-cmd --sort --glob-exclude --exclude copydir . 'cp -- %1 ./copydir/file%c.cpp' '\.cpp$'
+```
 
 ### Options
 

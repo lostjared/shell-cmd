@@ -167,6 +167,7 @@ std::string glob_to_regex(const std::string &glob);
 bool matches_filters(const fs::directory_entry &entry);
 bool proc_cmd(const std::string &cmd, std::span<const std::string> text,
               std::istream &confirmation_input, std::ostream *script,
+              std::optional<size_t> match_index,
               std::string file_string = "");
 void wait_for_slot();
 void wait_all();
@@ -1081,12 +1082,27 @@ static bool run_command(const std::string &display, std::istream &confirmation_i
  * @param text Span of strings: text[0] is the matched file path, text[1+] are extras.
  * @param confirmation_input Stream used to read confirmation replies.
  * @param script Stream used to save commands when exporting a script.
+ * @param match_index Zero-based index of the selected match in per-match mode.
  * @param file_string When --list-all is set, contains all matched paths joined by spaces.
  * @return true to continue processing, false to stop (stop-on-error triggered).
  */
 bool proc_cmd(const std::string &cmd, std::span<const std::string> text,
-              std::istream &confirmation_input, std::ostream *script, std::string file_string) {
+              std::istream &confirmation_input, std::ostream *script,
+              std::optional<size_t> match_index, std::string file_string) {
     std::string r = cmd;
+    if (match_index) {
+        const auto number = std::to_string(*match_index);
+        size_t pos = 0;
+        while ((pos = r.find("%c", pos)) != std::string::npos) {
+            if (pos > 0 && r[pos - 1] == '%') {
+                r.erase(pos - 1, 1); // Preserve an escaped %%c as literal %c.
+                ++pos;
+            } else {
+                r.replace(pos, 2, number);
+                pos += number.size();
+            }
+        }
+    }
     if (!text.empty()) {
         if (file_string.empty()) {
             auto fpath = fs::path(text[0]);
@@ -1228,11 +1244,13 @@ static bool run_command(const std::string &display, std::istream &confirmation_i
 
 static bool proc_argv(const std::string &program, std::span<const std::string> arguments,
                       std::string_view path, std::span<const std::string> files,
-                      std::istream &confirmation_input, std::ostream *script) {
+                      std::istream &confirmation_input, std::ostream *script,
+                      std::optional<size_t> match_index) {
     const fs::path matched_path(path);
     const std::string filename = matched_path.filename().string();
     const std::string stem = matched_path.stem().string();
     const std::string extension = matched_path.extension().string();
+    const std::string number = match_index ? std::to_string(*match_index) : "";
     std::vector<std::string> argv{program};
     for (const auto &argument : arguments) {
         if (opts.collect_all && argument == "%0") {
@@ -1248,12 +1266,13 @@ static bool proc_argv(const std::string &program, std::span<const std::string> a
                     ++i;
                     continue;
                 }
-                if (!opts.collect_all) {
+                if (match_index) {
                     switch (placeholder) {
                     case '0': expanded += filename; break;
                     case '1': expanded += path; break;
                     case 'b': expanded += stem; break;
                     case 'e': expanded += extension; break;
+                    case 'c': expanded += number; break;
                     default:
                         expanded += '%';
                         continue;
@@ -1304,7 +1323,8 @@ void print_help(const char *prog) {
         << "  " << g << "%1" << r << "          full path to matched file\n"
         << "  " << g << "%2+" << r << "         extra arguments from command line\n"
         << "  " << g << "%b" << r << "          basename without extension\n"
-        << "  " << g << "%e" << r << "          file extension (including dot)\n\n"
+        << "  " << g << "%e" << r << "          file extension (including dot)\n"
+        << "  " << g << "%c" << r << "          zero-based index of the selected match (per-match mode)\n\n"
         << "  (with -l/--list-all) %0 expands to all matched paths joined by spaces\n\n"
         << by << "options:" << r << "\n"
         << "  " << g << "-z, --regex-match" << r << "   Use regex_match instead of search\n"
@@ -1320,7 +1340,7 @@ void print_help(const char *prog) {
         << "  " << g << "--exec-cmd" << r << "         Explicitly select command mode (the default)\n"
         << "                     Incompatible with --files and --line-number\n"
         << "  " << g << "--exec-argv" << r << "        Run a program with separate arguments and no shell\n"
-        << "                     Use %0, %1, %b, %e, and %% in arguments\n"
+        << "                     Use %0, %1, %b, %e, %c, and %% in arguments\n"
         << "                     With --list-all, a standalone %0 expands to one argument per path\n"
         << "  " << g << "--stdin" << r << "            Read newline-delimited paths from stdin and omit the directory\n"
         << "  " << g << "--stdin0" << r << "           Read NUL-delimited paths from stdin and omit the directory\n"
@@ -1819,7 +1839,7 @@ int main(int argc, char **argv) {
             }
             auto &confirmation_input = confirmation_stream();
             if (exec_argv) {
-                proc_argv(input, command_arguments, {}, files, confirmation_input, script_output);
+                proc_argv(input, command_arguments, {}, files, confirmation_input, script_output, std::nullopt);
                 if (script_output)
                     return save_script(script);
                 if (interrupted)
@@ -1827,7 +1847,7 @@ int main(int argc, char **argv) {
                 return stats.search_failed || stats.commands_failed > 0 ? EXIT_FAILURE : EXIT_SUCCESS;
             }
             std::string all_files = join(files);
-            const bool completed = proc_cmd(input, args, confirmation_input, script_output, all_files);
+            const bool completed = proc_cmd(input, args, confirmation_input, script_output, std::nullopt, all_files);
             if (script_output)
                 return save_script(script);
             if (interrupted)
@@ -1838,12 +1858,14 @@ int main(int argc, char **argv) {
             return EXIT_FAILURE;
         }
 
+        size_t next_match_index = 0;
         visit_matches([&](const std::string &fullpath, size_t, std::string_view) {
+            const auto match_index = next_match_index++;
             auto &confirmation_input = confirmation_stream();
             if (exec_argv)
-                return proc_argv(input, command_arguments, fullpath, {}, confirmation_input, script_output);
+                return proc_argv(input, command_arguments, fullpath, {}, confirmation_input, script_output, match_index);
             args[0] = fullpath;
-            return proc_cmd(input, args, confirmation_input, script_output);
+            return proc_cmd(input, args, confirmation_input, script_output, match_index);
         });
         if (script_output)
             return save_script(script);

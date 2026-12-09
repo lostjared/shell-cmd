@@ -54,6 +54,7 @@ Inside `proc_cmd()`, the command template string is scanned and placeholders are
 | `%1` | The **full path** to the matched file |
 | `%b` | The **basename without extension**, extracted via `std::filesystem::path::stem()` |
 | `%e` | The **file extension** (including the dot), extracted via `std::filesystem::path::extension()` |
+| `%c` | The **zero-based index** of the selected match after sorting and slicing |
 | `%2`, `%3`, … | The **extra arguments** passed after the regex on the command line |
 
 If the full path for `%1` contains spaces, it is automatically wrapped in double quotes to prevent word-splitting by the shell.
@@ -636,6 +637,7 @@ shell-cmd -x "node_modules" --size +1K --type f . "wc -l %1" --expr 'glob("*.ts"
 | `%1` | Full path (e.g., `/home/user/docs/report.txt`) |
 | `%b` | Basename without extension (e.g., `report`) |
 | `%e` | File extension with dot (e.g., `.txt`) |
+| `%c` | Zero-based index of the selected match in per-match mode |
 | `%2` | First extra argument after the regex |
 | `%3` | Second extra argument after the regex |
 | `%N` | Nth extra argument (no upper limit) |
