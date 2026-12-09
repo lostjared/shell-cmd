@@ -486,6 +486,9 @@ namespace arg {
         /** @return Number of argv entries consumed so far. */
         size_t count() const { return static_cast<size_t>(index); }
 
+        /** @return Whether the end-of-options marker has been consumed. */
+        bool options_ended() const { return end_of_options; }
+
       protected:
         ArgumentData<String> arg_data;
         std::unordered_map<int, Argument<String>> arg_info;

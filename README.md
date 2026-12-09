@@ -21,14 +21,21 @@ sudo make install
 ## Usage
 
 ```
-shell-cmd [options] [--exec-cmd] [directory] "command %1 [%2 %3..]" pattern [extra_args..]
-shell-cmd --files [options] [directory] [pattern]
-shell-cmd --exec-argv [options] -- [directory] program pattern [args...]
+shell-cmd [options] [--exec-cmd] [directory ...] "command %1 [%2 %3..]" pattern [extra_args..]
+shell-cmd --files [options] [directory ...] [pattern]
+shell-cmd --exec-argv [options] [directory ...] -- program pattern [args...]
 ```
 
 Pass option values separately (`-d 1`, `--depth 1`) or attach them (`-d1`, `--depth=1`). Short flags can be grouped, as in `shell-cmd --files -a0 .`. Use an attached value for a pattern starting with a dash when passing it to an option such as `--exclude=-draft`.
 
-Omit the directory to read paths from piped or redirected stdin, one per line. Each directory is searched recursively and each file is checked directly. An existing directory in the first positional argument takes precedence during automatic detection. Use `--stdin` to select newline-delimited stdin explicitly, or `--stdin0` for NUL-delimited paths. Omit the directory with either flag. When stdin supplies paths, `--confirm` reads replies from the controlling terminal.
+Pass one or more existing directories before the command or pattern. The directories are searched in the order given. Sorting, slicing, and `--list-all` apply across the combined results. Use `--` after the directories if the command name or pattern itself names an existing directory. A leading `--` retains the single-directory syntax.
+
+```bash
+shell-cmd ./img ./Pictures "echo '%1'" '\.png$'
+shell-cmd --files --sort ./img ./Pictures '\.png$'
+```
+
+Omit the directories to read paths from piped or redirected stdin, one per line. Each directory is searched recursively and each file is checked directly. An existing directory in the first positional argument takes precedence during automatic detection. Use `--stdin` to select newline-delimited stdin explicitly, or `--stdin0` for NUL-delimited paths. Omit the directories with either flag. When stdin supplies paths, `--confirm` reads replies from the controlling terminal.
 
 ```bash
 echo "." | shell-cmd --files --smart-case '\.cpp$'
@@ -38,10 +45,10 @@ shell-cmd --files -0 . | shell-cmd --files --stdin0 --sort -0 '\.cpp$'
 
 ### Running a program with separate arguments
 
-With `--exec-argv`, give the executable name, the search pattern, and then the arguments to pass to the executable. Use `--` after the shell-cmd options so executable arguments such as `-l` are passed through. Use `--expr` to replace the positional pattern.
+With `--exec-argv`, give the executable name, the search pattern, and then the arguments to pass to the executable. Use `--` before the executable name so arguments such as `-l` are passed through. Use `--expr` to replace the positional pattern.
 
 ```bash
-shell-cmd --exec-argv --sort -- . wc '\.cpp$' -l -- '%1'
+shell-cmd --exec-argv --sort . -- wc '\.cpp$' -l -- '%1'
 find . -type f -name '*.cpp' -print0 |
     shell-cmd --stdin0 --exec-argv --list-all -- wc '\.cpp$' -l -- '%0'
 ```
@@ -94,7 +101,7 @@ shell-cmd --sort --glob-exclude --exclude copydir . 'cp -- %1 ./copydir/file%c.c
 | | `--output FILE` | Save expanded commands to a new Bash script |
 | `-v` | `--verbose` | Print each expanded command to stdout before running it |
 | `-a` | `--all` | Include hidden files and directories |
-| `-l` | `--list-all` | Run one command with `%0` set to a space-delimited list of all matched paths |
+| `-l` | `--list-all` | If there are matches, run one command with `%0` set to a space-delimited list of their paths |
 | `-d N` | `--depth N` | Max recursion depth (0 = current directory only) |
 | `-s SIZE` | `--size SIZE` | Filter by size: `+10M` (>10 MB), `-1K` (<1 KB), `4096` (exact). Suffixes: K, M, G |
 | `-m DAYS` | `--mtime DAYS` | Filter by modification time: `+7` (older than 7 days), `-1` (within last day) |
@@ -520,7 +527,7 @@ shell-cmd -e ./src "gcc -c %1 -o /tmp/%b.o" "\.c$"
 
 ## How It Works
 
-The program recursively walks the specified directory using `std::filesystem`. For each entry:
+The program recursively walks each specified directory using `std::filesystem`. For each entry:
 
 1. Hidden files (names starting with `.`) are skipped unless `-a` is set.
 2. The **exclude pattern** (`-x`) is tested against the entry's filename. If it matches, the entry (and its subtree, if a directory) is skipped.
@@ -531,7 +538,7 @@ The program recursively walks the specified directory using `std::filesystem`. F
 
 Glob patterns are converted to anchored regex before matching begins. With `--regex-match`, the search pattern must match the entire path and any exclude pattern must match the entire filename.
 
-When using `-l` / `--list-all`, `shell-cmd` does not run a command per file; it collects all matched paths, joins them with spaces, and runs the command exactly once with `%0` replaced by the full list string.
+With `-l` / `--list-all`, `shell-cmd` collects the matched paths, joins them with spaces, and runs one command with `%0` replaced by that list. An empty list skips the command.
 
 ## shell-cmd vs `find -exec`
 

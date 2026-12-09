@@ -1312,12 +1312,13 @@ void print_help(const char *prog) {
     std::string g = co ? "\x1b[32m" : "";
     std::string r = co ? "\x1b[0m" : "";
     std::cout
-        << b << "usage:" << r << " " << bw << prog << r << " [options] [--exec-cmd] [directory] \"command %1 [%2 %3..]\" pattern [extra_args..]\n"
-        << "       " << bw << prog << r << " --files [options] [directory] [pattern]\n"
-        << "       " << bw << prog << r << " --exec-argv [options] -- [directory] program pattern [args...]\n\n"
+        << b << "usage:" << r << " " << bw << prog << r << " [options] [--exec-cmd] [directory ...] \"command %1 [%2 %3..]\" pattern [extra_args..]\n"
+        << "       " << bw << prog << r << " --files [options] [directory ...] [pattern]\n"
+        << "       " << bw << prog << r << " --exec-argv [options] [directory ...] -- program pattern [args...]\n\n"
         << bw << "Recursively find matching paths and list them or run a command for each." << r << "\n\n"
-        << "Omit the directory to read paths from stdin, one per line.\n"
-        << "An existing directory in the directory position takes precedence.\n\n"
+        << "Pass existing directories first, or omit them to read paths from stdin, one per line.\n"
+        << "Use -- after the directories to mark where the command or pattern begins.\n"
+        << "A leading -- retains the single-directory syntax.\n\n"
         << by << "placeholders:" << r << "\n"
         << "  " << g << "%0" << r << "          filename only (no path, per-match mode)\n"
         << "  " << g << "%1" << r << "          full path to matched file\n"
@@ -1342,8 +1343,8 @@ void print_help(const char *prog) {
         << "  " << g << "--exec-argv" << r << "        Run a program with separate arguments and no shell\n"
         << "                     Use %0, %1, %b, %e, %c, and %% in arguments\n"
         << "                     With --list-all, a standalone %0 expands to one argument per path\n"
-        << "  " << g << "--stdin" << r << "            Read newline-delimited paths from stdin and omit the directory\n"
-        << "  " << g << "--stdin0" << r << "           Read NUL-delimited paths from stdin and omit the directory\n"
+        << "  " << g << "--stdin" << r << "            Read newline-delimited paths from stdin and omit directories\n"
+        << "  " << g << "--stdin0" << r << "           Read NUL-delimited paths from stdin and omit directories\n"
         << "  " << g << "--sort" << r << "             Sort matches by path, then line number\n"
         << "  " << g << "--take N" << r << "           Use at most the first N matches in the selected range\n"
         << "  " << g << "--range START,STOP" << r << " Use zero-based match indexes from START up to but excluding STOP\n"
@@ -1355,7 +1356,7 @@ void print_help(const char *prog) {
         << "  " << g << "--output FILE" << r << "      save expanded commands to a new Bash script without running them\n"
         << "  " << g << "-v, --verbose" << r << "       print each expanded command to stdout before running\n"
         << "  " << g << "-a, --all" << r << "           include hidden files/directories\n"
-        << "  " << g << "-l, --list-all" << r << "      collect all matches and invoke command once with %0=all-matches\n"
+        << "  " << g << "-l, --list-all" << r << "      run one command with %0=all matches if any match\n"
         << "  " << g << "-d, --depth N" << r << "       max recursion depth (0 = current dir only)\n"
         << "  " << g << "-s, --size SIZE" << r << "     filter by size: +10M (>10MB), -1K (<1KB),\n"
         << "                      4096 (exactly 4096 bytes). Suffixes: K, M, G\n"
@@ -1478,6 +1479,7 @@ int main(int argc, char **argv) {
         .addFlag('0', "null", "NUL-terminate paths");
 
     std::vector<std::string> positional;
+    std::optional<size_t> option_boundary;
     bool exec_cmd = false;
     bool exec_argv = false;
     bool stdin_paths_requested = false;
@@ -1619,10 +1621,14 @@ int main(int argc, char **argv) {
                 opts.null_separator = true;
                 break;
             case '-':
+                if (parser.options_ended() && !option_boundary)
+                    option_boundary = positional.size();
                 positional.push_back(option.arg_value);
                 break;
             }
         }
+        if (parser.options_ended() && !option_boundary)
+            option_boundary = positional.size();
     } catch (const arg::ArgException<> &e) {
         print_error(e.text());
         return EXIT_FAILURE;
@@ -1672,8 +1678,16 @@ int main(int argc, char **argv) {
     const bool paths_from_stdin = stdin_paths_requested || stdin_null ||
         (redirected_stdin && !explicit_file_mode_directory &&
          (positional.empty() || !fs::is_directory(positional.front(), ec)));
-    const size_t directory_count = paths_from_stdin ? 0 : 1;
     const size_t pattern_count = opts.expr_str.empty() ? 1 : 0;
+    size_t directory_count = paths_from_stdin ? 0 : 1;
+    if (!paths_from_stdin) {
+        // Keep the required command and pattern slots available. In listing mode the pattern is optional.
+        const size_t required_tail = opts.print_files ? 0 : 1 + pattern_count;
+        const size_t directory_limit = option_boundary.value_or(
+            positional.size() - std::min(positional.size(), required_tail));
+        while (directory_count < directory_limit && fs::is_directory(positional[directory_count], ec))
+            ++directory_count;
+    }
 
     if (opts.print_files) {
         if (opts.collect_all) {
@@ -1681,13 +1695,13 @@ int main(int argc, char **argv) {
             return EXIT_FAILURE;
         }
         if (positional.size() < directory_count || positional.size() > directory_count + pattern_count) {
-            print_error("--files requires a directory or paths from stdin and accepts one optional pattern or --expr.");
+            print_error("--files requires directories or paths from stdin and accepts one optional pattern or --expr.");
             return EXIT_FAILURE;
         }
     } else if (positional.size() < directory_count + 1 + pattern_count) {
         print_error(opts.expr_str.empty()
-                        ? "a directory or paths from stdin, a command, and a pattern are required."
-                        : "a directory or paths from stdin and a command are required with --expr.");
+                        ? "search directories or paths from stdin, a command, and a pattern are required."
+                        : "search directories or paths from stdin and a command are required with --expr.");
         print_help(argv[0]);
         return EXIT_FAILURE;
     }
@@ -1736,10 +1750,14 @@ int main(int argc, char **argv) {
         }
 
         const auto find_matches = [&](const auto &visit) {
-            if (paths_from_stdin)
+            if (paths_from_stdin) {
                 visit_stdin_paths(stdin_paths, matcher, visit);
-            else
-                walk_matches(positional.front(), matcher, visit);
+                return;
+            }
+            for (const auto &directory : std::span(positional).first(directory_count)) {
+                if (!walk_matches(directory, matcher, visit))
+                    return;
+            }
         };
         const auto visit_matches = [&](const auto &visit) {
             constexpr auto unlimited = std::numeric_limits<size_t>::max();
@@ -1832,7 +1850,7 @@ int main(int argc, char **argv) {
             });
             if (interrupted)
                 return 130;
-            if (files.empty() && (matcher.content || paths_from_stdin || exec_argv || opts.take || opts.range_length)) {
+            if (files.empty()) {
                 if (script_output)
                     return save_script(script);
                 return stats.search_failed ? EXIT_FAILURE : EXIT_SUCCESS;

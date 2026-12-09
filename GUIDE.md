@@ -13,7 +13,7 @@
 ```
 1. Parse command-line options and positional arguments
 2. Compile the search and exclude patterns or the filter expression
-3. Walk the target directory and apply the filters
+3. Walk each target directory and apply the filters
 4. Handle each match according to the selected mode
    - --files prints the path
    - --list-all collects the path for a single command invocation after the walk
@@ -26,12 +26,12 @@
 
 | Position | Meaning |
 |----------|---------|
-| 1st | **Path** — the root directory to search |
-| 2nd | **Command template** — shell command with `%` placeholders |
-| 3rd | **Pattern** — ECMAScript regex by default, or a glob or literal string depending on the options |
-| 4th+ | **Extra arguments** — substituted into `%2`, `%3`, etc. |
+| First | **Directories** — one or more existing roots to search |
+| Next | **Command template** — shell command with `%` placeholders |
+| Next | **Pattern** — ECMAScript regex by default, or a glob or literal string depending on the options |
+| Remaining | **Extra arguments** — substituted into `%2`, `%3`, etc. |
 
-Use `--expr` in place of the positional pattern. The first extra argument then follows the command template. In `--files` mode, pass the root directory followed by an optional pattern, or pass the root directory and supply `--expr`. Use `--` to treat everything that follows as positional.
+Use `--expr` in place of the positional pattern. The first extra argument then follows the command template. In `--files` mode, pass the directories followed by an optional pattern, or supply `--expr`. Use `--` to treat everything that follows as positional. Place it after the directories to mark where the command or pattern starts.
 
 ### Directory Traversal
 
@@ -415,7 +415,7 @@ Use `-l`/`--list-all` when you want a single command invocation with all matches
 shell-cmd -l . "echo Found files: %0" ".*\.log$"
 ```
 
-In this case, `shell-cmd` first collects all matched files and then executes only one command, instead of running the command once per file.
+`shell-cmd` collects the matched files and runs one command when the list contains at least one path. An empty list skips the command.
 
 ### 19. Delete Old Temp Files (Dry-Run)
 
