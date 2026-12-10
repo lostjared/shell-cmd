@@ -66,7 +66,13 @@ namespace arg {
     };
 
     /** @brief Discriminator for option kind used inside Argument. */
-    enum class ArgType { ARG_SINGLE, ARG_SINGLE_VALUE, ARG_DOUBLE, ARG_DOUBLE_VALUE, ARG_NONE };
+    enum class ArgType {
+        ARG_SINGLE,
+        ARG_SINGLE_VALUE,
+        ARG_DOUBLE,
+        ARG_DOUBLE_VALUE,
+        ARG_NONE
+    };
 
     /**
      * @struct Argument
@@ -77,12 +83,13 @@ namespace arg {
      * matched option code (or zero for positional arguments) and @c arg_value holds
      * any associated value string.
      */
-    template <StringType String = std::string> struct Argument {
-        String arg_name;  ///< Long option name (e.g. @c "output").
-        int arg_letter;   ///< Short option code (e.g. @c 'o') or unique integer for long-only options.
-        String arg_value; ///< Value string supplied after the option, if any.
-        ArgType arg_type; ///< Which @c ArgType variant this argument represents.
-        String desc;      ///< Human-readable description used in help output.
+    template <StringType String = std::string>
+    struct Argument {
+        String arg_name;                                        ///< Long option name (e.g. @c "output").
+        int arg_letter;                                         ///< Short option code (e.g. @c 'o') or unique integer for long-only options.
+        String arg_value;                                       ///< Value string supplied after the option, if any.
+        ArgType arg_type;                                       ///< Which @c ArgType variant this argument represents.
+        String desc;                                            ///< Human-readable description used in help output.
         bool (*accept_special_value)(const String &) = nullptr; ///< Accept additional empty or dash-prefixed values.
         ~Argument() = default;
         Argument() : arg_name{}, arg_letter{}, arg_value{}, arg_type{}, desc{} {}
@@ -97,7 +104,8 @@ namespace arg {
      * @brief Holds the raw @c argv strings converted to the target @c String type.
      * @tparam String String type satisfying StringType.
      */
-    template <StringType String = std::string> struct ArgumentData {
+    template <StringType String = std::string>
+    struct ArgumentData {
         std::vector<String> args; ///< Converted argv entries (argv[1] … argv[argc-1]).
         int argc = 0;             ///< Original argc value.
         ~ArgumentData() = default;
@@ -127,7 +135,8 @@ namespace arg {
      * @brief Exception thrown by Argz::proc() on unrecognised or malformed options.
      * @tparam String String type satisfying StringType.
      */
-    template <StringType String = std::string> class ArgException {
+    template <StringType String = std::string>
+    class ArgException {
       public:
         ArgException() = default;
         ArgException(const String &s) : value{s} {}
@@ -145,7 +154,8 @@ namespace arg {
      * Options are registered with addFlag() and addFlagValue() before parsing.
      * Extract arguments with operator>>() or call proc() directly.
      */
-    template <StringType String = std::string> class Argz {
+    template <StringType String = std::string>
+    class Argz {
       public:
         int flag = 0; ///< Result of the most recent extraction with operator>>.
 
@@ -412,7 +422,8 @@ namespace arg {
          * @tparam T Output stream type (e.g. @c std::ostream, @c std::wostream).
          * @param cout Destination stream.
          */
-        template <typename T> void help(T &cout) {
+        template <typename T>
+        void help(T &cout) {
             using char_type = typename std::decay<decltype(*std::declval<T>().rdbuf())>::type::char_type;
             const bool use_color = supportsColor(cout);
             auto write_ansi = [&](const char *seq) {
@@ -496,7 +507,8 @@ namespace arg {
       private:
         std::unordered_map<int, Argument<String>> long_arg_info;
 
-        template <typename Stream> static bool supportsColor(const Stream &stream) {
+        template <typename Stream>
+        static bool supportsColor(const Stream &stream) {
             if constexpr (std::is_same_v<Stream, std::ostream>) {
                 if (&stream != &std::cout) {
                     return false;

@@ -20,8 +20,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <format>
+#include <fstream>
 #include <grp.h>
 #include <iostream>
 #include <limits>
@@ -31,8 +31,8 @@
 #include <pwd.h>
 #include <regex>
 #include <signal.h>
-#include <spawn.h>
 #include <span>
+#include <spawn.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -129,24 +129,24 @@ struct Options {
     bool glob_exclude = false;                ///< If true (via -i/--glob-exclude), treat exclude pattern as a glob instead of regex.
     std::string expr_str;                     ///< Expression filter string from --expr.
     CaseMode case_mode = CaseMode::SENSITIVE;
-    bool fixed_strings = false;               ///< Treat the positional pattern as literal text.
-    bool print_files = false;                 ///< Print paths without invoking a shell.
-    bool null_separator = false;              ///< Terminate printed paths with a NUL byte.
+    bool fixed_strings = false;                 ///< Treat the positional pattern as literal text.
+    bool print_files = false;                   ///< Print paths without invoking a shell.
+    bool null_separator = false;                ///< Terminate printed paths with a NUL byte.
     std::optional<std::string> content_pattern; ///< Regex matched against each line of a file.
-    bool line_number = false;                 ///< List a record for each matching line.
-    bool sort_matches = false;                ///< Sort results by path and line number.
-    std::optional<size_t> take;               ///< Maximum number of selected matches.
-    size_t range_start = 0;                   ///< Number of matches to skip.
-    std::optional<size_t> range_length;       ///< Number of matches in the requested range.
+    bool line_number = false;                   ///< List a record for each matching line.
+    bool sort_matches = false;                  ///< Sort results by path and line number.
+    std::optional<size_t> take;                 ///< Maximum number of selected matches.
+    size_t range_start = 0;                     ///< Number of matches to skip.
+    std::optional<size_t> range_length;         ///< Number of matches in the requested range.
 };
 
 static Options opts; ///< Global runtime options.
 
 /// @brief Tracks execution statistics printed in the summary.
 struct Stats {
-    int files_matched = 0;   ///< Number of entries that matched all filters.
-    int commands_run = 0;    ///< Number of commands executed (or printed in dry-run).
-    int commands_failed = 0; ///< Number of commands that returned non-zero.
+    int files_matched = 0;      ///< Number of entries that matched all filters.
+    int commands_run = 0;       ///< Number of commands executed (or printed in dry-run).
+    int commands_failed = 0;    ///< Number of commands that returned non-zero.
     bool search_failed = false; ///< Whether an input path or file could not be searched.
 };
 
@@ -789,10 +789,13 @@ static bool walk_matches(const fs::path &path, const PathMatcher &matcher, const
     if (opts.max_depth >= 0 && depth > opts.max_depth)
         return true;
 
-    auto dir = fs::directory_iterator(path, fs::directory_options::skip_permission_denied);
-    for (const auto &entry : dir) {
+    std::error_code read_error;
+    fs::directory_iterator dir(path, fs::directory_options::skip_permission_denied, read_error);
+    const fs::directory_iterator end;
+    for (; dir != end; dir.increment(read_error)) {
         if (stop_requested || interrupted)
             return false;
+        const auto &entry = *dir;
         if (!include_name(entry, matcher))
             continue;
 
@@ -803,6 +806,10 @@ static bool walk_matches(const fs::path &path, const PathMatcher &matcher, const
 
         if (is_directory && !walk_matches(entry.path(), matcher, visit, depth + 1))
             return false;
+    }
+    if (read_error) {
+        print_error(std::format("could not read directory {}: {}", path.string(), read_error.message()));
+        stats.search_failed = true;
     }
     return true;
 }
@@ -1268,11 +1275,21 @@ static bool proc_argv(const std::string &program, std::span<const std::string> a
                 }
                 if (match_index) {
                     switch (placeholder) {
-                    case '0': expanded += filename; break;
-                    case '1': expanded += path; break;
-                    case 'b': expanded += stem; break;
-                    case 'e': expanded += extension; break;
-                    case 'c': expanded += number; break;
+                    case '0':
+                        expanded += filename;
+                        break;
+                    case '1':
+                        expanded += path;
+                        break;
+                    case 'b':
+                        expanded += stem;
+                        break;
+                    case 'e':
+                        expanded += extension;
+                        break;
+                    case 'c':
+                        expanded += number;
+                        break;
                     default:
                         expanded += '%';
                         continue;
@@ -1669,15 +1686,15 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
-    struct stat stdin_stat {};
+    struct stat stdin_stat{};
     const bool redirected_stdin = fstat(STDIN_FILENO, &stdin_stat) == 0 &&
-        (S_ISFIFO(stdin_stat.st_mode) || S_ISREG(stdin_stat.st_mode) || S_ISSOCK(stdin_stat.st_mode));
+                                  (S_ISFIFO(stdin_stat.st_mode) || S_ISREG(stdin_stat.st_mode) || S_ISSOCK(stdin_stat.st_mode));
     const bool explicit_file_mode_directory = opts.print_files && !positional.empty() &&
-        (positional.size() > 1 || !opts.expr_str.empty());
+                                              (positional.size() > 1 || !opts.expr_str.empty());
     std::error_code ec;
     const bool paths_from_stdin = stdin_paths_requested || stdin_null ||
-        (redirected_stdin && !explicit_file_mode_directory &&
-         (positional.empty() || !fs::is_directory(positional.front(), ec)));
+                                  (redirected_stdin && !explicit_file_mode_directory &&
+                                   (positional.empty() || !fs::is_directory(positional.front(), ec)));
     const size_t pattern_count = opts.expr_str.empty() ? 1 : 0;
     size_t directory_count = paths_from_stdin ? 0 : 1;
     if (!paths_from_stdin) {
