@@ -168,11 +168,10 @@ bool matches_filters(const fs::directory_entry &entry);
 bool proc_cmd(const std::string &cmd, std::span<const std::string> text,
               std::istream &confirmation_input, std::ostream *script,
               std::optional<size_t> match_index,
-              std::string file_string = "");
+              std::string_view quoted_paths = {});
 void wait_for_slot();
 void wait_all();
 std::string replace_string(std::string orig, const std::string &with, const std::string &rep);
-std::string join(std::vector<std::string> &v);
 
 /**
  * @brief Convert a glob pattern to an equivalent regex string.
@@ -971,23 +970,18 @@ void wait_all() {
     }
 }
 
-/**
- * @brief Join a vector of strings into a single space-delimited string.
- * @details Used by the @c --list-all mode to combine all matched file paths into
- *          one string that replaces @c %%0 in the command template.
- * @param v The vector of strings to join.
- * @return A string with each element separated by a space (trailing space included).
- */
-std::string join(std::vector<std::string> &v) {
-    std::string temp;
-    for (auto &i : v) {
-        temp += i + " ";
-    }
-    return temp;
-}
-
 static std::string shell_quote(const std::string &value) {
     return "'" + replace_string(value, "'", "'\\''") + "'";
+}
+
+static std::string shell_path_list(std::span<const std::string> paths) {
+    std::string list;
+    for (const auto &path : paths) {
+        if (!list.empty())
+            list += ' ';
+        list += shell_quote(path);
+    }
+    return list;
 }
 
 static void begin_script(std::ostream &script, bool exec_argv, bool paths_from_stdin) {
@@ -1081,21 +1075,40 @@ static bool run_command(const std::string &display, std::istream &confirmation_i
  * @brief Substitute placeholders in a command template and execute the result.
  * @details
  *   - Default mode (one invocation per match): %0=basename, %1=full path, %2+ extra args.
- *   - --list-all mode (-l): collects all matching file paths into a single space-delimited
- *     string and passes this as file_string. In this mode %0 is replaced with the full
- *     list of matches, not individual filenames.
+ *   - --list-all mode (-l): %0 expands to a list of individually shell-quoted paths.
  *   - Supports confirm mode, dry-run, parallel forking, and stop-on-error.
  * @param cmd  The command template string.
  * @param text Span of strings: text[0] is the matched file path, text[1+] are extras.
  * @param confirmation_input Stream used to read confirmation replies.
  * @param script Stream used to save commands when exporting a script.
  * @param match_index Zero-based index of the selected match in per-match mode.
- * @param file_string When --list-all is set, contains all matched paths joined by spaces.
+ * @param quoted_paths Shell-quoted argument list for --list-all.
  * @return true to continue processing, false to stop (stop-on-error triggered).
  */
 bool proc_cmd(const std::string &cmd, std::span<const std::string> text,
               std::istream &confirmation_input, std::ostream *script,
-              std::optional<size_t> match_index, std::string file_string) {
+              std::optional<size_t> match_index, std::string_view quoted_paths) {
+    if (!quoted_paths.empty()) {
+        std::string expanded;
+        size_t start = 0;
+        for (;;) {
+            const auto next = cmd.find("%0", start);
+            auto part = cmd.substr(start, next == std::string::npos ? next : next - start);
+            // Expand extra arguments only in the template so placeholders in paths stay literal.
+            for (size_t i = 0; i < text.size(); ++i) {
+                const auto placeholder = std::format("%{}", i + 1);
+                const auto &argument = text[i];
+                const auto replacement = argument.contains(' ') ? std::format("\"{}\"", argument) : argument;
+                part = replace_string(std::move(part), placeholder, replacement);
+            }
+            expanded += part;
+            if (next == std::string::npos)
+                return run_command(expanded, confirmation_input, script);
+            expanded += quoted_paths;
+            start = next + 2;
+        }
+    }
+
     std::string r = cmd;
     if (match_index) {
         const auto number = std::to_string(*match_index);
@@ -1111,30 +1124,15 @@ bool proc_cmd(const std::string &cmd, std::span<const std::string> text,
         }
     }
     if (!text.empty()) {
-        if (file_string.empty()) {
-            auto fpath = fs::path(text[0]);
-            auto fname = fpath.filename().string();
-            r = replace_string(r, "%0", fname);
-            r = replace_string(r, "%b", fpath.stem().string());
-            r = replace_string(r, "%e", fpath.extension().string());
-        }
-    }
-    if (file_string.empty() && !text.empty()) {
+        const auto fpath = fs::path(text[0]);
+        r = replace_string(r, "%0", fpath.filename().string());
+        r = replace_string(r, "%b", fpath.stem().string());
+        r = replace_string(r, "%e", fpath.extension().string());
         for (size_t i = 0; i < text.size(); ++i) {
             auto placeholder = std::format("%{}", i + 1);
             if (i == 0 && text[i].find(' ') != std::string::npos)
                 r = replace_string(r, placeholder, std::format("\"{}\"", text[i]));
             else
-                r = replace_string(r, placeholder, std::string{text[i]});
-        }
-    } else {
-
-        r = replace_string(r, "%0", file_string);
-        for (size_t i = 0; i < text.size(); ++i) {
-            std::string placeholder = std::format("%{}", i + 1);
-            if (text[i].find(' ') != std::string::npos) {
-                r = replace_string(r, placeholder, std::format("\"{}\"", text[i]));
-            } else
                 r = replace_string(r, placeholder, std::string{text[i]});
         }
     }
@@ -1154,7 +1152,7 @@ static bool run_command(const std::string &display, std::istream &confirmation_i
         *script << '\n';
         return true;
     }
-    const bool parallel = opts.jobs > 1 && (!opts.collect_all || argv.empty());
+    const bool parallel = opts.jobs > 1 && !opts.collect_all;
     if (parallel && !opts.dry_run) {
         wait_for_slot();
         if (stop_requested || interrupted)
@@ -1343,7 +1341,7 @@ void print_help(const char *prog) {
         << "  " << g << "%b" << r << "          basename without extension\n"
         << "  " << g << "%e" << r << "          file extension (including dot)\n"
         << "  " << g << "%c" << r << "          zero-based index of the selected match (per-match mode)\n\n"
-        << "  (with -l/--list-all) %0 expands to all matched paths joined by spaces\n\n"
+        << "  (with -l/--list-all) use %0 unquoted to pass each matched path as a separate argument\n\n"
         << by << "options:" << r << "\n"
         << "  " << g << "-z, --regex-match" << r << "   Use regex_match instead of search\n"
         << "  " << g << "-b, --glob" << r << "          Treat pattern as a glob (*, ?) instead of regex\n"
@@ -1369,6 +1367,7 @@ void print_help(const char *prog) {
         << "                     Implies --files\n"
         << "  " << g << "-0, --null" << r << "          With --files, terminate each record with NUL instead of newline\n"
         << "                     In line text, escape NUL as \\0 and backslash as \\\\\n"
+        << "  " << g << "-print0, --print0" << r << "   Print matching paths with NUL delimiters (same as --files -0)\n"
         << "  " << g << "-n, --dry-run" << r << "       dry-run, print commands without executing\n"
         << "  " << g << "--output FILE" << r << "      save expanded commands to a new Bash script without running them\n"
         << "  " << g << "-v, --verbose" << r << "       print each expanded command to stdout before running\n"
@@ -1431,10 +1430,21 @@ int main(int argc, char **argv) {
         SORT,
         TAKE,
         RANGE,
-        OUTPUT
+        OUTPUT,
+        PRINT0
     };
 
-    arg::Argz parser(argc, argv);
+    // Normalize the find-style spelling while preserving positional arguments after --.
+    std::vector<char *> parser_argv(argv, argv + argc);
+    char print0_option[] = "--print0";
+    for (auto &argument : std::span(parser_argv).subspan(1)) {
+        const std::string_view token(argument);
+        if (token == "--")
+            break;
+        if (token == "-print0")
+            argument = print0_option;
+    }
+    arg::Argz parser(argc, parser_argv.data());
     parser.addFlag('n', "dry-run mode")
         .addFlag('n', "dry-run", "dry-run mode")
         .addFlag('v', "verbose output")
@@ -1482,6 +1492,7 @@ int main(int argc, char **argv) {
         .addFlag(IGNORE_CASE, "ignore-case", "case-insensitive patterns")
         .addFlag(SMART_CASE, "smart-case", "case sensitivity based on each pattern")
         .addFlag(FILES, "files", "print matching paths")
+        .addFlag(PRINT0, "print0", "print NUL-terminated matching paths")
         .addFlag(EXEC_CMD, "exec-cmd", "run a command on matching paths")
         .addFlag(EXEC_ARGV, "exec-argv", "run a program without a shell")
         .addFlag(STDIN_PATHS, "stdin", "read newline-delimited paths from stdin")
@@ -1635,6 +1646,10 @@ int main(int argc, char **argv) {
                 opts.line_number = true;
                 break;
             case '0':
+                opts.null_separator = true;
+                break;
+            case PRINT0:
+                opts.print_files = true;
                 opts.null_separator = true;
                 break;
             case '-':
@@ -1881,14 +1896,14 @@ int main(int argc, char **argv) {
                     return 130;
                 return stats.search_failed || stats.commands_failed > 0 ? EXIT_FAILURE : EXIT_SUCCESS;
             }
-            std::string all_files = join(files);
-            const bool completed = proc_cmd(input, args, confirmation_input, script_output, std::nullopt, all_files);
+            const bool completed = proc_cmd(input, args, confirmation_input, script_output,
+                                            std::nullopt, shell_path_list(files));
             if (script_output)
                 return save_script(script);
             if (interrupted)
                 return 130;
             if (completed)
-                return stats.search_failed ? EXIT_FAILURE : EXIT_SUCCESS;
+                return stats.search_failed || stats.commands_failed > 0 ? EXIT_FAILURE : EXIT_SUCCESS;
             std::cerr << "List all command failed.\n";
             return EXIT_FAILURE;
         }

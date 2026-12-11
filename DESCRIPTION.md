@@ -126,7 +126,7 @@ The built-in help and repository README define these placeholders:
 | `%b` | basename without extension |
 | `%e` | file extension including the dot |
 
-When `-l` or `--list-all` is used, `%0` changes meaning and expands to all matched paths joined by spaces.
+With `-l` or `--list-all`, unquoted `%0` expands to one argument per matched path.
 
 ## Options
 

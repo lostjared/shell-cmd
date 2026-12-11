@@ -95,13 +95,14 @@ shell-cmd --sort --glob-exclude --exclude copydir . 'cp -- %1 ./copydir/file%c.c
 | | `--range START,STOP` | Use matches from the zero-based index START up to but excluding STOP |
 | | `--line-number` | With `--contains`, print each matching line as `path:line:text`. Implies `--files` |
 | `-0` | `--null` | Terminate each output record with a NUL byte in `--files` mode |
+| `-print0` | `--print0` | Print matching paths with NUL delimiters, equivalent to `--files -0` |
 | `-i` | `--glob-exclude` | Treat the exclude pattern (`-x`) as a glob instead of regex |
 | `-f EXPR` | `--expr EXPR` | Compose `glob()`, `regex()`, and `regex_match()` with `and`/`or`/`not` to replace the positional pattern |
 | `-n` | `--dry-run` | Dry-run — print commands without executing |
 | | `--output FILE` | Save expanded commands to a new Bash script |
 | `-v` | `--verbose` | Print each expanded command to stdout before running it |
 | `-a` | `--all` | Include hidden files and directories |
-| `-l` | `--list-all` | If there are matches, run one command with `%0` set to a space-delimited list of their paths |
+| `-l` | `--list-all` | If there are matches, run one command and expand unquoted `%0` to one argument per path |
 | `-d N` | `--depth N` | Max recursion depth (0 = current directory only) |
 | `-s SIZE` | `--size SIZE` | Filter by size: `+10M` (>10 MB), `-1K` (<1 KB), `4096` (exact). Suffixes: K, M, G |
 | `-m DAYS` | `--mtime DAYS` | Filter by modification time: `+7` (older than 7 days), `-1` (within last day) |
@@ -143,7 +144,7 @@ Use `--files` to see what matches or feed the paths to another program. The exis
 shell-cmd --files --glob-exclude --exclude build .
 
 # Count lines in matching source files, including paths with spaces or newlines
-shell-cmd --files -0 --glob . '*.cpp' | xargs -0 -r wc -l --
+shell-cmd -print0 --glob . '*.cpp' | xargs -0 -r wc -l --
 ```
 
 `--files` writes one path per line by default and exits successfully when there are no matches. `-0` ends each record with a NUL byte, so paths containing newlines remain unambiguous. `--files` cannot be combined with `--list-all`. Execution options such as `--dry-run` and `--jobs` have no effect in this mode.
@@ -432,10 +433,10 @@ shell-cmd -n . "mkdir -p /tmp/by-ext/%e && cp %1 /tmp/by-ext/%e/%0" ".*"
 Run a single batch command with all matches:
 
 ```bash
-shell-cmd -l . "wc -l %0" "\.cpp$"
+shell-cmd -l . "wc -l -- %0" "\.cpp$"
 ```
 
-In this mode, `%0` is substituted with a single space-separated string containing every matched path.
+Use `%0` unquoted in the command template. `shell-cmd` quotes each matched path so the command receives one argument per path, including names with spaces, quotes, or newlines.
 
 ### Metadata Filters
 
@@ -538,7 +539,7 @@ The program recursively walks each specified directory using `std::filesystem`. 
 
 Glob patterns are converted to anchored regex before matching begins. With `--regex-match`, the search pattern must match the entire path and any exclude pattern must match the entire filename.
 
-With `-l` / `--list-all`, `shell-cmd` collects the matched paths, joins them with spaces, and runs one command with `%0` replaced by that list. An empty list skips the command.
+With `-l` / `--list-all`, `shell-cmd` collects the matched paths and runs one command with each path passed as a separate argument at unquoted `%0`. An empty list skips the command.
 
 ## shell-cmd vs `find -exec`
 

@@ -123,6 +123,7 @@ shell-cmd --files [options] <path> [pattern]
 | `-b` | `--glob` | **Glob mode** — treat pattern as a glob (`*`, `?`) instead of regex |
 | | `--files` | Print matching paths without invoking a command |
 | `-0` | `--null` | End each output record with a NUL byte in `--files` mode |
+| `-print0` | `--print0` | List matches with NUL delimiters, equivalent to `--files -0` |
 | | `--contains REGEX` | Keep files with a line matching the content regex |
 | | `--exec-cmd` | Explicitly select command mode, which is also the default |
 | | `--line-number` | With `--contains`, print each matching line as `path:line:text`. Implies `--files` |
@@ -409,7 +410,7 @@ shell-cmd . "ls -lh %1" ".*" -s +10M
 
 ### 18. List All Matches in One Command (list-all)
 
-Use `-l`/`--list-all` when you want a single command invocation with all matches joined into one string and substituted by `%0`:
+Use `-l`/`--list-all` to run one command with a separate argument for each path. Leave `%0` unquoted inside the command template.
 
 ```bash
 shell-cmd -l . "echo Found files: %0" ".*\.log$"
@@ -633,7 +634,7 @@ shell-cmd -x "node_modules" --size +1K --type f . "wc -l %1" --expr 'glob("*.ts"
 
 | Placeholder | Value |
 |-------------|-------|
-| `%0` | Filename only (e.g., `report.txt`); in `--list-all` mode, all matched paths joined by spaces |
+| `%0` | Filename only (e.g., `report.txt`). In `--list-all` mode, use it unquoted for one argument per matched path |
 | `%1` | Full path (e.g., `/home/user/docs/report.txt`) |
 | `%b` | Basename without extension (e.g., `report`) |
 | `%e` | File extension with dot (e.g., `.txt`) |
@@ -654,7 +655,7 @@ If you're familiar with `find . -exec`, here's how `shell-cmd` compares:
 | **Full path placeholder** | `%1` | `{}` |
 | **Extra arguments** | `%2`, `%3`, … with validation | Not supported — use shell variables |
 | **Pattern matching** | Regex, glob, literal text, or a filter expression on the full path | Glob (`-name`) or implementation-varying `-regex` |
-| **Path listing** | `--files` with optional NUL delimiters (`-0`) | `-print` or `-print0` |
+| **Path listing** | `--files` or `-print0` for NUL-delimited output | `-print` or `-print0` |
 | **Dry-run** | Built-in `-n` flag | No native support |
 | **Verbose mode** | Built-in `-v` flag | No native support |
 | **Filtering by metadata** | Size (`-s`/`--size`), time (`-m`/`--mtime`), permissions (`-p`/`--perm`), owner (`-u`/`--user`), group (`-g`/`--group`), type (`-t`/`--type`) | Size, time, permissions, ownership, type, boolean logic |
