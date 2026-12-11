@@ -145,9 +145,16 @@ shell-cmd --files --glob-exclude --exclude build .
 
 # Count lines in matching source files, including paths with spaces or newlines
 shell-cmd -print0 --glob . '*.cpp' | xargs -0 -r wc -l --
+
+# Pass matching paths to an MXParser program as separate arguments
+shell-cmd -print0 . '\.c$' | ls-c -m cstd -r main.c --args0
 ```
 
 `--files` writes one path per line by default and exits successfully when there are no matches. `-0` ends each record with a NUL byte, so paths containing newlines remain unambiguous. `--files` cannot be combined with `--list-all`. Execution options such as `--dry-run` and `--jobs` have no effect in this mode.
+
+Pipe NUL-delimited output to a reader such as `ls-c --args0` or `xargs -0`.
+Bash command substitution discards NUL bytes, and unquoted substitution
+splits filenames at whitespace.
 
 ## Select a Slice of Matches
 
